@@ -53,13 +53,22 @@ fixed in 7.3.7/7.3.6:
 - `c42da1d3ba9d` (bpf, lsm) — `lsm_verifier_ops` wires `->is_valid_access`
   straight to `btf_ctx_access()`, which ignores `enum bpf_access_type`, so a
   store into an LSM context passes verification and the reload is stamped a
-  trusted pointer. Yields arbitrary kernel **read**.
+  trusted pointer. Yields arbitrary kernel **read** at any address: the helper's
+  source is an `unsafe_ptr` scalar, so no range check applies to it.
+- The **write** cannot go through that forged pointer. `ARG_PTR_TO_MEM` is
+  documented as "(stack, packet, map value)" and `check_func_arg()` rejects any
+  `PTR_TO_BTF_ID` base for writable memory, so a map value plus a scalar offset
+  is the only writable base available. The verifier bounds that offset by
+  `min(value_size, MAX_VAR_OFF)`, so the write reaches
+  `[wmap.value, wmap.value + min(value_size, 512 MiB))` — a 512 MiB window
+  anchored at a BPF map's value area rather than any address.
 - `6185d4fc6e64` and `cdefba74b53f` (bpf) — `arg_track` mis-attributes stores
   through spilled or joined frame pointers, so a loop counter escapes its proven
-  range. Intended to yield arbitrary kernel **write**.
+  range. This is the intended route to a *fully* unbounded write; on 7.3.5 it
+  verifies but does not yet reach past the map's own object.
 
-Neither bug has a CVE yet; they are identified by upstream fix. A working probe
-lives in `tools/vuln-rw/` and needs `CAP_BPF`.
+Neither bug has a CVE yet; they are identified by upstream fix. Working probes
+live in `tools/vuln-rw/` (`strread`, `winrw`) and need `CAP_BPF`.
 
 ## Compatibility and limits
 
