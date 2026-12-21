@@ -44,6 +44,23 @@ Implement the `read`, `write`, and optional `close` callbacks in [`include/lmm_r
 
 The RW source must address kernel virtual memory and support writes to writable kernel data, including page-table entries. It need not offer allocation or a call ioctl. The scratch page is temporarily made executable and restored during normal teardown; a failed restoration requires inspection before the RW source is unloaded.
 
+## Vulnerability-backed RW source
+
+The intended backing is a kernel vulnerability rather than a shipped module, so
+the project is a manual mapper abusing two verifier bugs present since 7.3.5 and
+fixed in 7.3.7/7.3.6:
+
+- `c42da1d3ba9d` (bpf, lsm) — `lsm_verifier_ops` wires `->is_valid_access`
+  straight to `btf_ctx_access()`, which ignores `enum bpf_access_type`, so a
+  store into an LSM context passes verification and the reload is stamped a
+  trusted pointer. Yields arbitrary kernel **read**.
+- `6185d4fc6e64` and `cdefba74b53f` (bpf) — `arg_track` mis-attributes stores
+  through spilled or joined frame pointers, so a loop counter escapes its proven
+  range. Intended to yield arbitrary kernel **write**.
+
+Neither bug has a CVE yet; they are identified by upstream fix. A working probe
+lives in `tools/vuln-rw/` and needs `CAP_BPF`.
+
 ## Compatibility and limits
 
 The live path requires x86-64, a symbol-bearing `vmlinux` matching the running build ID, readable `/proc/kallsyms` addresses, and a kernel exposing the expected `execmem_alloc_rw` / `execmem_restore_rox` / `execmem_free` API. `make live-layout` checks the relevant function signatures against the current kernel headers. Set `LMM_VMLINUX` or `LMM_KERNEL_LAYOUT` to override the default artifact paths.
