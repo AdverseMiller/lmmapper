@@ -1,15 +1,13 @@
-// Probes the BPF-LSM context-write bug (upstream c42da1d3ba9d; present in 7.3.5).
-//
-// lsm_verifier_ops wires ->is_valid_access straight to btf_ctx_access(), which never
-// inspects enum bpf_access_type. Every other user of that helper either goes through
-// bpf_tracing_btf_ctx_access() or open-codes a `type != BPF_READ` test first. So for
-// BPF LSM a STORE into the context passes verification -- confirmed on this kernel at
-// insn `*(u64 *)(r6 +0) = r3`.
-//
-// Storing a scalar of our choosing into the ctx slot that holds the hook's first
-// argument, then *reloading* it, makes check_mem_access() stamp the destination
-// register with that argument's type: a trusted `struct file *`. The reload must not
-// be CSE'd away, hence the memory clobber -- otherwise the register stays a scalar.
+/* Arbitrary kernel READ via the BPF-LSM context-write bug (c42da1d3ba9d).
+ *
+ * An LSM store into the context passes verification, so we put our own address
+ * into the slot the verifier types as the hook's argument and reload it. The
+ * memory clobber stops clang CSE'ing the reload away, which would otherwise
+ * leave the register a plain scalar.
+ *
+ * The write half is still open: an LSM program can neither store through a
+ * PTR_TO_BTF_ID nor pass one as a writable ARG_PTR_TO_MEM.
+ */
 #include "vmlinux.h"
 
 #define __uint(name, val) int (*name)[val]
