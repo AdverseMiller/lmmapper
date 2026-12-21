@@ -4,6 +4,7 @@
 
 #include <cpuid.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -312,6 +313,7 @@ int lmm_live_open_with_rw(struct lmm_rw *rw, struct lmm_live **out, struct lmm_m
     return 0;
 
 fail:
+    fprintf(stderr,"[E] open_with_rw failed: %d (%s)\n", result, strerror(-result));
     if (lmm_live_close(live)) return -EIO;
     return result;
 }

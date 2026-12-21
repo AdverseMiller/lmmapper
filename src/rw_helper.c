@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -76,10 +77,14 @@ int lmm_rw_open_helper(struct lmm_rw *rw) {
 
 int lmm_live_open(struct lmm_live **out, struct lmm_map_backend *backend) {
     struct lmm_rw rw = {0};
+    const char *backend_name = getenv("LMM_RW_BACKEND");
     int result;
 
     if (!out || !backend) return -EINVAL;
-    result = lmm_rw_open_helper(&rw);
+    if (backend_name && !strcmp(backend_name, "vuln"))
+        result = lmm_rw_open_vuln(&rw, getenv("LMM_VULN_OBJECT"));
+    else
+        result = lmm_rw_open_helper(&rw);
     if (result) return result;
     return lmm_live_open_with_rw(&rw, out, backend);
 }

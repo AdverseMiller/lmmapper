@@ -27,4 +27,10 @@ void lmm_rw_close(struct lmm_rw *rw);
 /* Example adapter backed by the module/ RW-only test device. */
 int lmm_rw_open_helper(struct lmm_rw *rw);
 
+/* Adapter backed by a manually mapped BPF-LSM program that abuses a verifier
+ * bug for the kernel read/write primitive. object_path may be NULL to use the
+ * default build product. Reads reach any kernel address; writes reach a
+ * 512 MiB window anchored at the program's map and return -ERANGE outside it. */
+int lmm_rw_open_vuln(struct lmm_rw *rw, const char *object_path);
+
 #endif

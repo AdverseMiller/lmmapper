@@ -70,6 +70,13 @@ fixed in 7.3.7/7.3.6:
 Neither bug has a CVE yet; they are identified by upstream fix. Working probes
 live in `tools/vuln-rw/` (`strread`, `winrw`) and need `CAP_BPF`.
 
+`src/rw_vuln.c` wires that into the mapper as an alternative RW source; select
+it with `LMM_RW_BACKEND=vuln` (and `LMM_VULN_OBJECT` to relocate the BPF
+object). The mapper runs end to end on it - symbols resolve, the kernel reads
+back, and the scratch trampoline writes and verifies - and stops at the first
+PTE write, because that address sits in the direct map while the write window
+is anchored in vmalloc. Closing that gap needs the unbounded write.
+
 ## Compatibility and limits
 
 The live path requires x86-64, a symbol-bearing `vmlinux` matching the running build ID, readable `/proc/kallsyms` addresses, and a kernel exposing the expected `execmem_alloc_rw` / `execmem_restore_rox` / `execmem_free` API. `make live-layout` checks the relevant function signatures against the current kernel headers. Set `LMM_VMLINUX` or `LMM_KERNEL_LAYOUT` to override the default artifact paths.
