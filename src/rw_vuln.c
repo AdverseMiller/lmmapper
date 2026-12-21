@@ -20,6 +20,7 @@
 #include "lmm_rw.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -123,6 +124,7 @@ static int read_kernel(void *state, uint64_t address, void *destination, size_t 
         command.address = address + done;
         command.length = chunk;
         result = transfer(device, &command, &answer);
+        if (getenv("LMM_VULN_DEBUG")) fprintf(stderr,"[dbg] read 0x%llx -> %d len=%llu\n",(unsigned long long)command.address,result,(unsigned long long)answer.length);
         if (result) return result;
         if (answer.length) return (int)answer.length;   /* helper errno */
         value = answer.result;
@@ -143,6 +145,11 @@ static int write_kernel(void *state, uint64_t address, const void *source, size_
 
     if (address < device->window_base ||
         address >= device->window_base + LMM_VULN_WINDOW_SIZE) {
+        if (getenv("LMM_VULN_DEBUG"))
+            fprintf(stderr, "[E] out of window 0x%llx, window 0x%llx..0x%llx\n",
+                    (unsigned long long)address,
+                    (unsigned long long)device->window_base,
+                    (unsigned long long)(device->window_base + LMM_VULN_WINDOW_SIZE));
         return -ERANGE;
     }
 
@@ -158,6 +165,7 @@ static int write_kernel(void *state, uint64_t address, const void *source, size_
         if (bpf_map_update_elem(device->src_fd, &key, &value, BPF_ANY))
             return -errno;
         result = transfer(device, &command, &answer);
+        if (getenv("LMM_VULN_DEBUG")) fprintf(stderr,"[dbg] write 0x%llx off=0x%llx -> %d res=%llu\n",(unsigned long long)command.address,(unsigned long long)command.result,result,(unsigned long long)answer.result);
         if (result) return result;
         if ((int64_t)answer.result < 0) return (int)answer.result;
         done += chunk;
