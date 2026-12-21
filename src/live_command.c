@@ -1,7 +1,11 @@
+#define _GNU_SOURCE
 #include "lmm_live_command.h"
 #include "lmm_live.h"
 #include "lmm_symbols.h"
 
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -9,6 +13,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * Hand the module to the kernel's own loader instead of mapping it by hand.
+ *
+ * finit_module() performs the whole job the live path reproduces piece by
+ * piece: it allocates the image, copies it in, applies relocations, sets the
+ * section protections and calls the entry point through do_one_initcall().
+ * Neither of the two writes that block manual mapping is involved - not the
+ * PTE that would make the scratch executable, nor the task's restart block -
+ * so no arbitrary write is required.
+ *
+ * The cost is that it inherits the loader's signature check, which manual
+ * mapping sidesteps by never entering load_module(). With
+ * CONFIG_MODULE_SIG_FORCE unset, which is the default, an unsigned module is
+ * accepted; on an enforcing kernel it is not, and the manual path is the only
+ * option left.
+ */
+static int lmm_loader_load(const char *path) {
+    int descriptor;
+    long observed;
+
+    descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) return -errno;
+    errno = 0;
+    observed = syscall(SYS_finit_module, descriptor, NULL, 0);
+    if (observed < 0) observed = -errno;
+    if (close(descriptor) && observed >= 0) observed = -errno;
+    return observed < 0 ? (int)observed : 0;
+}
 
 static int parse_argument(const char *text, uint64_t *value) {
     char *end;
@@ -37,7 +70,17 @@ int lmm_live_command(int argc, char **argv) {
 
     if (argc != 5 && argc != 6) return 2;
     release = argc == 6 && !strcmp(argv[5], "--release");
-    if (argc == 6 && !release) return 2;
+    if (argc == 6 && !release && strcmp(argv[5], "--loader")) return 2;
+
+    if (argc == 6 && !strcmp(argv[5], "--loader")) {
+        int loader_result = lmm_loader_load(argv[1]);
+        if (loader_result) {
+            fprintf(stderr, "Loader insert failed: %s\n", strerror(-loader_result));
+            return 1;
+        }
+        printf("Inserted %s through the kernel loader.\n", argv[1]);
+        return 0;
+    }
     if (parse_argument(argv[3], &first) || parse_argument(argv[4], &second)) {
         fprintf(stderr, "Map arguments must be unsigned integers in decimal or 0x hexadecimal.\n");
         return 2;
