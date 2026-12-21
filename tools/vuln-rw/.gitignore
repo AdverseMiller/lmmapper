@@ -2,3 +2,5 @@ vmlinux.h
 probe.bpf.o
 loader
 strread
+winrw.bpf.o
+winrw
