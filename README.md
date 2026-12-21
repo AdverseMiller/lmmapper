@@ -73,9 +73,33 @@ live in `tools/vuln-rw/` (`strread`, `winrw`) and need `CAP_BPF`.
 `src/rw_vuln.c` wires that into the mapper as an alternative RW source; select
 it with `LMM_RW_BACKEND=vuln` (and `LMM_VULN_OBJECT` to relocate the BPF
 object). The mapper runs end to end on it - symbols resolve, the kernel reads
-back, and the scratch trampoline writes and verifies - and stops at the first
-PTE write, because that address sits in the direct map while the write window
-is anchored in vmalloc. Closing that gap needs the unbounded write.
+back, and the scratch trampoline writes and verifies - then stops at the first
+out-of-window write, which is the task's restart block in
+`lmm_live_invoke()`. The PTE write that follows it is never reached.
+
+A forged pointer *can* reach an arbitrary address, but only one bit at a time:
+`ARG_PTR_TO_BTF_ID` uses `btf_ptr_types`, which `check_func_arg()` does not
+gate against `MEM_RDONLY`, so helpers taking such an argument accept the
+forged pointer. The only helper in this kernel that stores through one is
+`bpf_bprm_opts_set()`, and it stores the one-bit `secureexec` field, so the
+reachable bit positions are 2 mod 8. That cannot lay down a PTE value or a
+pointer. `bpf_seq_write()` would be full width but is dispatched only for
+`BPF_TRACE_ITER`, and iterator contexts reject the store that forges the
+pointer, so the two halves do not meet.
+
+### Loader mode
+
+`--loader` hands the object to the kernel's own loader instead of mapping it:
+
+    ./lmmapper module/helper.ko init_module 0 0 --loader
+
+`finit_module()` allocates, copies, relocates, protects and calls the entry
+point itself, so neither out-of-window write is involved and no arbitrary write
+is required. It needs no vulnerability and no `helper.ko`. The trade-off is
+that it inherits the loader's signature check, which manual mapping avoids by
+never entering `load_module()`: with `CONFIG_MODULE_SIG_FORCE` unset - the
+default - an unsigned module is accepted, and on an enforcing kernel the call
+fails with `-EKEYREJECTED` and the manual path is the only option.
 
 ## Compatibility and limits
 
