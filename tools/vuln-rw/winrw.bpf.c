@@ -30,8 +30,12 @@
 
 #define BPF_MAP_TYPE_ARRAY 2
 
-/* 512 MiB minus room for the largest access, so offset+size still fits. */
+/* Window size minus room for the largest access, so offset+size still fits.
+ * Overridable: a small window lands in kmalloc (direct map) instead of
+ * vmalloc, which matters when the target is a page-table page. */
+#ifndef WINMASK
 #define WINMASK 0x1fffffc0ULL
+#endif
 
 struct ctl {
 	__u64 addr;

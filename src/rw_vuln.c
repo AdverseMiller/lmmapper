@@ -49,7 +49,9 @@
 
 /* 512 MiB, matching WINMASK in winrw.bpf.c. */
 #ifndef LMM_VULN_WINDOW_SIZE
+#ifndef LMM_VULN_WINDOW_SIZE
 #define LMM_VULN_WINDOW_SIZE 536870912U
+#endif
 #endif
 /* The trampoline needs only a few dozen bytes; give it a page so the PTE
  * juggling in live_bridge.c has somewhere sane to land. */
