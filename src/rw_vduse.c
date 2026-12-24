@@ -290,8 +290,12 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
 
         switch (mode) {
         case 1: message.msg.uaddr = base + physical + iova; break;
+        case 5: message.msg.uaddr = base + physical + 2 * iova; break;
+        case 4: message.msg.uaddr = base + physical + iova - (iova &
+                         (LMM_VDUSE_PAGE - 1)); break;
         case 2: message.msg.uaddr = base + physical - iova; break;
         case 3: message.msg.uaddr = base + physical + 2 * iova; break;
+        case 6: message.msg.uaddr = base + physical - iova; break;
         default: message.msg.uaddr = base + physical; break;
         }
     }
@@ -337,26 +341,35 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
 
     /* The domain file is indexed by the iova the entry was installed at, and
      * the caller's offset within the frame is added on top. */
-    mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                   MAP_SHARED, st->domain_fd, (off_t)iova);
-    if (mapping == MAP_FAILED) return -errno;
+    /* Round down to a frame boundary: mapping at an unaligned iova would give
+     * a mapping shorter than the offset added to it. */
+    {
+        uint64_t frame = iova & ~((uint64_t)LMM_VDUSE_PAGE - 1);
+
+        mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, st->domain_fd, (off_t)frame);
+        if (mapping == MAP_FAILED) return -errno;
+        mapping = (char *)mapping + (iova - frame) + offset;
+    }
     if (getenv("LMM_ZERO_OFFSET")) offset = 0;
     if (getenv("LMM_BUMP_OFFSET")) offset += strtoull(getenv("LMM_BUMP_OFFSET"), NULL, 0);
     if (getenv("LMM_DUMP") && st == g_vduse) {
-        unsigned char *dump = (unsigned char *)dest;
+        const unsigned char *base = (const unsigned char *)mapping;
         size_t i;
 
-        for (i = 0; i < size && i < 64; i++)
-            dump[i] = ((const unsigned char *)mapping)[i];
-        fprintf(stderr, "[dump] iova=0x%llx off=0x%llx:",
-                (unsigned long long)iova, (unsigned long long)offset);
-        for (i = 0; i < 32; i++) fprintf(stderr, "%02x", dump[i]);
-        fprintf(stderr, "\n");
+        fprintf(stderr, "[dump] iova=0x%llx off=0x%llx size=%zu\n",
+                (unsigned long long)iova, (unsigned long long)offset, size);
+        for (i = 0; i < 4096; i += 512) {
+            int j;
+
+            fprintf(stderr, "  +%03lx:", (unsigned long)(offset + i));
+            for (j = 0; j < 16; j++) fprintf(stderr, "%02x", base[i + j]);
+            fprintf(stderr, "\n");
+        }
         lmm_bus_armed = 0;
         munmap(mapping, LMM_VDUSE_PAGE);
         return 0;
     }
-    mapping = (char *)mapping + offset;
 
     /* A frame the domain cannot resolve raises SIGBUS on first touch. Without
      * a guard the kernel would re-deliver it forever. */
@@ -392,13 +405,35 @@ static int translate_boot(struct vduse_state *st, const char *kernel_image)
     uint64_t found[LMM_SYM_COUNT] = {0};
     unsigned char build_id[20];
     unsigned char signature[32];
-    uint64_t text_va, pgd, page_offset, signature_offset;
+    uint64_t text_va, pgd, page_offset, signature_offset, image_text_va;
     uint64_t physical = 0;
     FILE *image;
     int result;
 
     result = lmm_live_image_symbols(kernel_image, wanted, found, build_id);
     if (result) { say("cannot read image symbols: %s", strerror(-result)); return -1; }
+
+    /* The running kernel is relocated, so the image's own addresses must be
+     * shifted by however far the live one sits from it. The unslid base is
+     * still needed to locate segments inside the on-disk image. */
+    image_text_va = found[0];
+    {
+        uint64_t live_stext = 0, image_stext = found[0];
+
+        if (lmm_kallsyms_resolve(NULL, "_stext", &live_stext) == 0 &&
+            live_stext && image_stext) {
+            int64_t slide = (int64_t)live_stext - (int64_t)image_stext;
+
+            if ((slide & 0xfff) == 0 && slide > -INT64_C(0x100000000) &&
+                slide < INT64_C(0x100000000)) {
+                for (int i = 0; i < LMM_SYM_COUNT; i++)
+                    if (found[i]) found[i] += (uint64_t)slide;
+                ok("kernel image slid by 0x%llx",
+                   (unsigned long long)(slide < 0 ? -slide : slide));
+            }
+        }
+    }
+
     text_va = found[0];
     pgd = found[1];
     page_offset = found[2];
@@ -406,9 +441,10 @@ static int translate_boot(struct vduse_state *st, const char *kernel_image)
 
     image = fopen(kernel_image, "rb");
     if (!image) { say("cannot open %s", kernel_image); return -1; }
-    if (image_offset_for_va(image, text_va + 0x1000, &signature_offset) < 0) {
+    if (image_offset_for_va(image, image_text_va + 0x1000,
+                            &signature_offset) < 0) {
         say("no load segment for va 0x%llx",
-            (unsigned long long)text_va + 0x1000);
+            (unsigned long long)image_text_va + 0x1000);
         fclose(image);
         return -1;
     }
@@ -445,6 +481,12 @@ static int translate_boot(struct vduse_state *st, const char *kernel_image)
 
     st->image_base = text_va;
     st->delta = text_va - physical;
+    if (getenv("LMM_V2P"))
+        fprintf(stderr, "[setup] text_va=0x%llx physical=0x%llx delta=0x%llx "
+                        "image_end=0x%llx\n",
+                (unsigned long long)text_va, (unsigned long long)physical,
+                (unsigned long long)(text_va - physical),
+                (unsigned long long)(text_va + 1));
     st->pgd_va = pgd;
 
     /* page_offset_base holds the first direct-map address; the symbol's own
@@ -459,6 +501,9 @@ static int translate_boot(struct vduse_state *st, const char *kernel_image)
         if (read_physical(st, frame, &base, sizeof base) < 0 || !base)
             base = page_offset;
         st->page_offset = base;
+        if (getenv("LMM_V2P"))
+            fprintf(stderr, "[v2p] read page_offset_base -> 0x%llx\n",
+                    (unsigned long long)base);
         ok("direct map starts at 0x%llx", (unsigned long long)base);
     }
 
@@ -504,7 +549,9 @@ static int translate_boot(struct vduse_state *st, const char *kernel_image)
                     filesz = *(const uint64_t *)(program + 32);
                     if (vaddr + filesz > farthest) farthest = vaddr + filesz;
                 }
-                if (farthest > text_va) image_size = farthest - text_va;
+                /* The program headers describe unslid addresses. */
+                if (farthest > image_text_va)
+                    image_size = farthest - image_text_va;
             }
         }
         if (probe_file) fclose(probe_file);
@@ -532,6 +579,13 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
                 (unsigned long long)address,
                 (unsigned long long)st->page_offset,
                 (unsigned long long)st->vmemmap_base);
+
+    if (getenv("LMM_V2P"))
+        fprintf(stderr, "[v2p] va=0x%llx img=0x%llx..0x%llx delta=0x%llx\n",
+                (unsigned long long)address,
+                (unsigned long long)st->image_base,
+                (unsigned long long)st->image_end,
+                (unsigned long long)st->delta);
 
     /* The kernel image is mapped one-to-one at its physical load address. */
     if (address >= st->image_base && address < st->image_end) {
