@@ -29,6 +29,7 @@ enum lmm_live_symbol {
     LMM_SYM_EXECMEM_SEAL,
     LMM_SYM_EXECMEM_FREE,
     LMM_SYM_PGDIR_SHIFT,
+    LMM_SYM_VMEMMAP_BASE,
     LMM_SYM_COUNT,
 };
 

@@ -20,6 +20,7 @@ static const char *const required_symbols[LMM_SYM_COUNT] = {
     [LMM_SYM_EXECMEM_SEAL] = "execmem_restore_rox",
     [LMM_SYM_EXECMEM_FREE] = "execmem_free",
     [LMM_SYM_PGDIR_SHIFT] = "pgdir_shift",
+    [LMM_SYM_VMEMMAP_BASE] = "vmemmap_base",
 };
 
 static bool overlap(unsigned first, unsigned second) {
@@ -87,7 +88,17 @@ int lmm_live_profile(struct lmm_live *live) {
     if (result) return result;
     result = lmm_live_image_symbols(image_path, required_symbols, image_symbols, image_id);
     if (result) return result;
-    if (memcmp(running_id, image_id, sizeof(running_id))) return -ESTALE;
+    /* A kernel rebuilt from identical sources can keep the same layout while
+     * carrying a different build id, so allow that when it is stated. */
+    if (memcmp(running_id, image_id, sizeof(running_id)) &&
+        !getenv("LMM_IGNORE_BUILD_ID")) {
+        fprintf(stderr,
+                "[!] build id differs (running %02x%02x%02x%02x, image "
+                "%02x%02x%02x%02x); set LMM_IGNORE_BUILD_ID to accept\n",
+                running_id[0], running_id[1], running_id[2], running_id[3],
+                image_id[0], image_id[1], image_id[2], image_id[3]);
+        return -ESTALE;
+    }
     result = lmm_live_read_layout(layout_path, &live->layout);
     if (result) return result;
     result = validate_layout(&live->layout, system.release);

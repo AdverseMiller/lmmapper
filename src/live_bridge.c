@@ -271,39 +271,47 @@ int lmm_live_open_with_rw(struct lmm_rw *rw, struct lmm_live **out, struct lmm_m
         goto fail;
     }
     live->scratch_address = live->rw.scratch_address;
-    result = lmm_live_profile(live);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] profile\n"); result = lmm_live_profile(live);
     if (result) goto fail;
-    result = physical_mask(&live->physical_mask);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] physmask\n"); result = physical_mask(&live->physical_mask);
     if (result) goto fail;
-    result = lmm_live_read_word(live, live->symbols[LMM_SYM_PAGE_OFFSET], &live->direct_map);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] read_page_offset\n"); result = lmm_live_read_word(live, live->symbols[LMM_SYM_PAGE_OFFSET], &live->direct_map);
     if (result) goto fail;
     live->pgdir_shift = 39;
     if (live->symbols[LMM_SYM_PGDIR_SHIFT]) {
         result = lmm_live_read(live, live->symbols[LMM_SYM_PGDIR_SHIFT], &live->pgdir_shift, sizeof(live->pgdir_shift));
         if (result) goto fail;
     }
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] pgdir_shift=%u\n", live->pgdir_shift);
     if (live->pgdir_shift != 39 && live->pgdir_shift != 48) {
         result = -EOPNOTSUPP;
         goto fail;
     }
-    result = pin_task(live);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] pin_task\n"); result = pin_task(live);
     if (result) goto fail;
-    result = find_current_task(live);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] find_task\n"); result = find_current_task(live);
     if (result) goto fail;
-    result = lmm_live_permissions(live, live->scratch_address, &executable, &writable, &live->pte_address, &live->original_pte);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] permissions\n"); result = lmm_live_permissions(live, live->scratch_address, &executable, &writable, &live->pte_address, &live->original_pte);
     if (result) goto fail;
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] perms exec=%d wr=%d pte=0x%llx nx=%d wr_bit=%d\n",
+                executable, writable,
+                (unsigned long long)live->original_pte,
+                !!(live->original_pte & LMM_NX),
+                !!(live->original_pte & LMM_WRITABLE));
     if (executable || !writable || !(live->original_pte & LMM_NX) || !(live->original_pte & LMM_WRITABLE)) {
         result = -EOPNOTSUPP;
         goto fail;
     }
-    result = lmm_live_read(live, live->scratch_address, live->original_buffer, sizeof(live->original_buffer));
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] save_buffer\n"); result = lmm_live_read(live, live->scratch_address, live->original_buffer, sizeof(live->original_buffer));
     if (result) goto fail;
     live->buffer_saved = true;
     result = lmm_live_invoke(live, live->symbols[LMM_SYM_FLUSH_TLB], 0, 0, &ignored);
     if (result) goto fail;
     changed_pte = live->original_pte & ~LMM_NX;
     live->pte_changed = true;
-    result = lmm_live_write_checked(live, live->pte_address, &changed_pte, 8);
+    if(getenv("LMM_STEP"))fprintf(stderr,"[step] write_pte\n"); result = lmm_live_write_checked(live, live->pte_address, &changed_pte, 8);
     if (result) goto fail;
     result = lmm_live_invoke(live, live->symbols[LMM_SYM_FLUSH_TLB], 0, 0, &ignored);
     if (result) goto fail;

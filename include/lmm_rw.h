@@ -33,4 +33,16 @@ int lmm_rw_open_helper(struct lmm_rw *rw);
  * 512 MiB window anchored at the program's map and return -ERANGE outside it. */
 int lmm_rw_open_vuln(struct lmm_rw *rw, const char *object_path);
 
+/* Adapter backed by CVE-2026-99683 (vduse VA/PA confusion). It faults the
+ * vduse domain file to map one chosen *physical* page read/write, then
+ * translates kernel virtual addresses to physical ones before using it.
+ * object_path may be NULL. Returns -ENOENT when the vduse interfaces are
+ * absent, so the caller can report "drivers not loaded?". */
+int lmm_rw_open_vduse(struct lmm_rw *rw, const char *kernel_image);
+
+/* Release everything lmm_rw_open_vduse acquired: close descriptors, destroy
+ * the vduse and vdpa devices and remove the vhost-vdpa node, so the vduse
+ * stack modules can be unloaded afterwards. Safe to call twice. */
+void lmm_vduse_release(void);
+
 #endif
