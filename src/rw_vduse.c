@@ -70,12 +70,10 @@ struct vduse_state {
     uint64_t delta;      /* kernel image VA minus PA */
     uint64_t image_base; /* first kernel image VA we trust */
     uint64_t image_end;
-    int bulk_mapped;     /* whole window installed as one iotlb entry */
     uint64_t probe_at;   /* physical address read back during setup */
     uint64_t window_va;  /* where the address window actually landed */
     int window_fd;       /* shared file backing the address window */
     void *window;        /* mapping whose VA range stands in for physical */
-    void *far_window;    /* the same file mapped far away, for diagnosis */
     size_t window_size;
     uint64_t pgd_va;     /* page-table root */
     uint64_t page_offset; /* direct map base */
@@ -181,9 +179,8 @@ static uint64_t highest_ram_end(void)
 
 static int map_frame(struct vduse_state *st, uint64_t physical,
                      uint64_t *iova_out);
-static int mapped_read(struct vduse_state *st, uint64_t iova, void *dest,
-                       size_t size);
-static int read_word(struct vduse_state *st, uint64_t iova, uint64_t *out);
+static int mapped_read(struct vduse_state *st, uint64_t iova,
+                       uint64_t offset, void *dest, size_t size);
 
 
 /* Read bytes from the on-disk kernel image at a file offset. */
@@ -286,7 +283,18 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     /* The entry resolves to phys(uaddr) + iova, and phys(uaddr) tracks uaddr
      * itself while it lies in the window, so naming physical + iova selects
      * the frame we want. */
-    message.msg.uaddr = (uint64_t)(uintptr_t)st->window + physical + iova;
+    {
+        uint64_t base = (uint64_t)(uintptr_t)st->window;
+        const char *env = getenv("LMM_UADDR_MODE");
+        uint64_t mode = env ? strtoull(env, NULL, 0) : 0;
+
+        switch (mode) {
+        case 1: message.msg.uaddr = base + physical + iova; break;
+        case 2: message.msg.uaddr = base + physical - iova; break;
+        case 3: message.msg.uaddr = base + physical + 2 * iova; break;
+        default: message.msg.uaddr = base + physical; break;
+        }
+    }
     if (getenv("LMM_TRACE"))
         fprintf(stderr, "[trace] map_frame phys=0x%llx iova=0x%llx "
                         "window=%p uaddr=0x%llx\n",
@@ -307,34 +315,48 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     return 0;
 }
 
-/* Install the entry for one physical frame and read from it. */
+/* Install the entry for one physical frame and read from it. The domain file
+ * is indexed by the entry's iova, so the position within the frame is added
+ * separately. */
 static int read_physical(struct vduse_state *st, uint64_t physical,
                          void *destination, size_t size)
 {
     uint64_t iova = 0;
 
     if (map_frame(st, physical, &iova) < 0) return -EIO;
-    return mapped_read(st, iova, destination, size);
+    return mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1),
+                       destination, size);
 }
 
 /* Read through the frame currently mapped at iova. */
-static int mapped_read(struct vduse_state *st, uint64_t iova, void *dest,
-                       size_t size)
+static int mapped_read(struct vduse_state *st, uint64_t iova,
+                       uint64_t offset, void *dest, size_t size)
 {
     void *mapping;
     int failed;
 
-    /* Map the frame that contains the address, then read from the right
-     * offset within it, so an unaligned access stays inside one frame. */
-    {
-        uint64_t frame = iova & ~(uint64_t)(LMM_VDUSE_PAGE - 1);
-        uint64_t offset = iova - frame;
+    /* The domain file is indexed by the iova the entry was installed at, and
+     * the caller's offset within the frame is added on top. */
+    mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
+                   MAP_SHARED, st->domain_fd, (off_t)iova);
+    if (mapping == MAP_FAILED) return -errno;
+    if (getenv("LMM_ZERO_OFFSET")) offset = 0;
+    if (getenv("LMM_BUMP_OFFSET")) offset += strtoull(getenv("LMM_BUMP_OFFSET"), NULL, 0);
+    if (getenv("LMM_DUMP") && st == g_vduse) {
+        unsigned char *dump = (unsigned char *)dest;
+        size_t i;
 
-        mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                       MAP_SHARED, st->domain_fd, (off_t)frame);
-        if (mapping == MAP_FAILED) return -errno;
-        mapping = (char *)mapping + offset;
+        for (i = 0; i < size && i < 64; i++)
+            dump[i] = ((const unsigned char *)mapping)[i];
+        fprintf(stderr, "[dump] iova=0x%llx off=0x%llx:",
+                (unsigned long long)iova, (unsigned long long)offset);
+        for (i = 0; i < 32; i++) fprintf(stderr, "%02x", dump[i]);
+        fprintf(stderr, "\n");
+        lmm_bus_armed = 0;
+        munmap(mapping, LMM_VDUSE_PAGE);
+        return 0;
     }
+    mapping = (char *)mapping + offset;
 
     /* A frame the domain cannot resolve raises SIGBUS on first touch. Without
      * a guard the kernel would re-deliver it forever. */
@@ -495,13 +517,6 @@ static int translate_boot(struct vduse_state *st, const char *kernel_image)
     return 0;
 }
 
-/* Read one word through a frame that is already mapped at iova. */
-static int read_word(struct vduse_state *st, uint64_t iova, uint64_t *out)
-{
-    /* Reuse the guarded path: an unguarded dereference would let the kernel
-     * re-deliver SIGBUS forever when a page cannot be resolved. */
-    return mapped_read(st, iova, out, sizeof *out);
-}
 
 /* Translate one kernel virtual address to a physical frame. The kernel image
  * is contiguous so the boot-time delta covers it; everything else is reached
@@ -551,7 +566,7 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
             if (traced) fprintf(stderr, "[trace] map_frame failed\n");
             return -EINVAL;
         }
-        if (read_word(st, iova + index * 8, &slot) < 0) {
+        if (mapped_read(st, iova, index * 8, &slot, sizeof slot) < 0) {
             if (traced) fprintf(stderr, "[trace] read_word failed\n");
             return -EIO;
         }
@@ -631,20 +646,33 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
 
         if (map_frame(st, physical, &iova) < 0)
             return -EIO;
-        (void)iova;
 
+        /* The domain file is indexed by absolute address, so name the frame
+         * itself rather than the scratch iova the entry happens to use. */
         if (writing) {
             void *mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                                 MAP_SHARED, st->domain_fd, (off_t)iova);
+                                 MAP_SHARED, st->domain_fd,
+                                 (off_t)physical);
 
             if (mapping == MAP_FAILED) return -errno;
             memcpy(mapping, target, chunk);
             munmap(mapping, LMM_VDUSE_PAGE);
         } else {
-            int rc = mapped_read(st, iova, target, chunk);
+            int rc = mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1),
+                                 target, chunk);
             if (getenv("LMM_TRACE"))
                 fprintf(stderr, "[trace]   read iova=0x%llx rc=%d errno=%d\n",
                         (unsigned long long)iova, rc, rc < 0 ? errno : 0);
+            if (getenv("LMM_TRACE"))
+                fprintf(stderr, "[trace]   frame=0x%llx off=0x%llx "
+                                "bytes %02x%02x%02x%02x\n",
+                        (unsigned long long)(physical &
+                                             ~(uint64_t)(LMM_VDUSE_PAGE - 1)),
+                        (unsigned long long)(physical & (LMM_VDUSE_PAGE - 1)),
+                        ((const unsigned char *)target)[0],
+                        ((const unsigned char *)target)[1],
+                        ((const unsigned char *)target)[2],
+                        ((const unsigned char *)target)[3]);
             if (rc < 0) return -EIO;
         }
         done += chunk;
@@ -888,9 +916,6 @@ int lmm_rw_open_vduse(struct lmm_rw *rw, const char *kernel_image)
         /* vhost_vdpa_va_map() derives the frame from the *userspace address*
          * of uaddr, so the window must be resident at the very address it is
          * meant to name. Reserve that range and map onto it. */
-        st->far_window = mmap((void *)(uintptr_t)(1ULL << 44),
-                          st->window_size, PROT_READ | PROT_WRITE,
-                          MAP_SHARED | MAP_NORESERVE, st->window_fd, 0);
     st->window = mmap((void *)(uintptr_t)LMM_VDUSE_WINDOW_VA,
                           st->window_size, PROT_READ | PROT_WRITE,
                           MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
@@ -940,7 +965,6 @@ int lmm_rw_open_vduse(struct lmm_rw *rw, const char *kernel_image)
     /* Rather than installing one entry for all of physical memory, which pins
      * millions of struct pages and makes every unmap scan them, install a
      * single-page entry on demand. */
-    st->bulk_mapped = 0;
 
     /* Confirm the primitive really returns the frame we name, by reading a
      * spot in the on-disk image whose contents are known. */
@@ -950,14 +974,14 @@ int lmm_rw_open_vduse(struct lmm_rw *rw, const char *kernel_image)
         FILE *verify = fopen(kernel_image, "rb");
 
         if (verify) {
-            if (fseek(verify, (long)(0x200000 + 0x290), SEEK_SET) == 0)
+            if (fseek(verify, (long)0x200000, SEEK_SET) == 0)
                 if (fread(want, 1, sizeof want, verify) != sizeof want) {}
             fclose(verify);
         }
-        if (read_physical(st, st->probe_at + 0x290, back, sizeof back) == 0)
+        if (read_physical(st, st->probe_at, back, sizeof back) == 0)
             fprintf(stderr, "[probe] pa=0x%llx got=%02x%02x%02x%02x "
                             "want=%02x%02x%02x%02x\n",
-                    (unsigned long long)(st->probe_at + 0x290),
+                    (unsigned long long)st->probe_at,
                     back[0], back[1], back[2], back[3],
                     want[0], want[1], want[2], want[3]);
         else
