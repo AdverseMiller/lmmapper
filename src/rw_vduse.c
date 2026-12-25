@@ -424,15 +424,16 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
      * the caller's offset within the frame is added on top. */
     /* Round down to a frame boundary: mapping at an unaligned iova would give
      * a mapping shorter than the offset added to it. */
+    void *base;
     {
         uint64_t frame = iova & ~((uint64_t)LMM_VDUSE_PAGE - 1);
 
-        mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                       MAP_SHARED, st->domain_fd, (off_t)frame);
-        if (mapping == MAP_FAILED) {
+        base = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
+                    MAP_SHARED, st->domain_fd, (off_t)frame);
+        if (base == MAP_FAILED) {
             return -errno;
         }
-        mapping = (char *)mapping + (iova - frame) + offset;
+        mapping = (char *)base + (iova - frame) + offset;
     }
 
     /* A frame the domain cannot resolve raises SIGBUS on first touch. Without
@@ -442,7 +443,7 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
     if (!failed) memcpy(dest, mapping, size);
     lmm_bus_armed = 0;
 
-    munmap(mapping, LMM_VDUSE_PAGE);
+    munmap(base, LMM_VDUSE_PAGE);
     return failed ? -EIO : 0;
 }
 
@@ -1002,6 +1003,44 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
              "2>/dev/null", st->name);
     if (system(command)) { /* sysfs nudge; failure is not fatal */ }
     usleep(300000);
+
+    /* Report what the bind actually produced, because "no domain descriptor"
+     * on its own does not distinguish a driver that failed to bind from one
+     * that bound and placed its entry somewhere unexpected. */
+    {
+        char path[320];
+        char value[128];
+        FILE *report;
+
+        snprintf(path, sizeof path,
+                 "/sys/bus/vdpa/devices/%s/driver_override", st->name);
+        report = fopen(path, "r");
+        if (report) {
+            if (fgets(value, sizeof value, report))
+                fprintf(stderr, "[probe] driver_override=%s", value);
+            else
+                fprintf(stderr, "[probe] driver_override empty\n");
+            fclose(report);
+        } else {
+            fprintf(stderr, "[probe] no driver_override node\n");
+        }
+
+        snprintf(path, sizeof path, "/sys/bus/vdpa/devices/%s/driver", st->name);
+        report = fopen(path, "r");
+        if (report) {
+            char target[256];
+            ssize_t length = readlink(path, target, sizeof target - 1);
+
+            if (length > 0) {
+                target[length] = 0;
+                fprintf(stderr, "[probe] bound driver=%s\n",
+                        strrchr(target, '/') ? strrchr(target, '/') + 1 : target);
+            }
+            fclose(report);
+        } else {
+            fprintf(stderr, "[probe] not bound to any driver\n");
+        }
+    }
 
     /* Coherent allocations land high in the ioVA space, so locate the
      * entry instead of assuming it starts at zero. The descriptor comes
