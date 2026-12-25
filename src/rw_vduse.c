@@ -129,17 +129,27 @@ static void *responder(void *arg)
     struct vduse_dev_request request;
     struct vduse_dev_response response;
 
+    /* Wait before reading. A blocking read here would sit in the kernel until
+     * the next request arrived, so the thread would not notice that it had
+     * been asked to stop until then, and the teardown that joins it would wait
+     * just as long. */
     while (st->serving) {
-        ssize_t got = read(st->dev_fd, &request, sizeof request);
+        struct pollfd pollfd = { .fd = st->dev_fd, .events = POLLIN };
+        int ready = poll(&pollfd, 1, 100);
 
-        if (got == (ssize_t)sizeof request) {
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) continue;
+        {
+            ssize_t got = read(st->dev_fd, &request, sizeof request);
+
+            if (got != (ssize_t)sizeof request) break;
             memset(&response, 0, sizeof response);
             response.request_id = request.request_id;
             response.result = VDUSE_REQ_RESULT_OK;
             if (write(st->dev_fd, &response, sizeof response) < 0) break;
-        } else {
-            struct pollfd pollfd = { .fd = st->dev_fd, .events = POLLIN };
-            if (poll(&pollfd, 1, 100) < 0 && errno != EINTR) break;
         }
     }
     return NULL;
@@ -1090,7 +1100,9 @@ void lmm_vduse_release(void)
     g_vduse = NULL;
 
     st->serving = false;
+    if (getenv("LMM_STEP")) fprintf(stderr, "[step] release: joining server\n");
     if (st->server_up) pthread_join(st->server, NULL);
+    if (getenv("LMM_STEP")) fprintf(stderr, "[step] release: joined\n");
 
     if (st->window) munmap(st->window, st->window_size);
     if (st->window_fd >= 0) close(st->window_fd);

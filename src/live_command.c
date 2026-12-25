@@ -114,7 +114,11 @@ int lmm_live_command(int argc, char **argv) {
         }
     }
     if (address && (!release || result)) printf("Mapped image remains allocated at 0x%016" PRIx64 ".\n", address);
+    if (getenv("LMM_STEP")) fprintf(stderr, "[step] closing backend\n");
     close_result = lmm_live_close(live);
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] backend closed rc=%d result=%d\n",
+                close_result, result);
     if (close_result) {
         fprintf(stderr, "CRITICAL: bootstrap restoration failed: %s; keep the RW source available and inspect kernel state.\n", strerror(-close_result));
         result = close_result;

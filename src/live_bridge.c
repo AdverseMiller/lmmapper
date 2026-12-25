@@ -390,8 +390,12 @@ int lmm_live_close(struct lmm_live *live) {
     int next;
 
     if (!live) return 0;
+    if (getenv("LMM_STEP")) fprintf(stderr, "[step] close: pte_changed=%d\n",
+                                    (int)live->pte_changed);
     if (live->pte_changed) {
         next = lmm_live_write_checked(live, live->pte_address, &live->original_pte, 8);
+        if (getenv("LMM_STEP"))
+            fprintf(stderr, "[step] close: pte restored rc=%d\n", next);
         if (next && !result) result = next;
         if (!next && live->block_saved) {
             int64_t ignored;
@@ -408,6 +412,8 @@ int lmm_live_close(struct lmm_live *live) {
         next = lmm_live_write_checked(live, live->block_address, live->original_block, live->layout.restart_size);
         if (next && !result) result = next;
     }
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] close: state restored result=%d\n", result);
     if (result) return result;
     if (live->signals_blocked) sigprocmask(SIG_SETMASK, &live->signals, NULL);
     if (live->pinned) sched_setaffinity(0, sizeof(live->affinity), &live->affinity);
