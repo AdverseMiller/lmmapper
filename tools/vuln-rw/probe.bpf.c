@@ -96,7 +96,7 @@ int probe(void *ctx)
 	if (c->op == OP_FORGED_WRITE) {
 		/* NOT YET WORKING: both routes to a write are closed for an
 		 * LSM program. Direct BTF store -> "only read is supported"
-		 * (non-alloc object, no btf_struct_access). Helper dst ->
+		 * (non-alloc object, no btf_struct_access). Program destination ->
 		 * ARG_PTR_TO_MEM is "(stack, packet, map value)" and any
 		 * PTR_TO_BTF_ID base type is rejected for writable-mem args. */
 		c->result = 0xffffffffULL;
