@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* The smallest module that does something observable: it prints on load.
- * Used to prove lmmapper can map and run a module without the helper. */
+ * Used to prove lmmapper can map and run a module by hand. */
 
 #include <linux/module.h>
 #include <linux/kernel.h>
