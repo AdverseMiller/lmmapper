@@ -38,7 +38,7 @@ int lmm_rw_open_vuln(struct lmm_rw *rw, const char *object_path);
  * translates kernel virtual addresses to physical ones before using it.
  * object_path may be NULL. Returns -ENOENT when the vduse interfaces are
  * absent, so the caller can report "drivers not loaded?". */
-int lmm_rw_open_vduse(struct lmm_rw *rw, const char *kernel_image);
+int lmm_rw_open_vduse(struct lmm_rw *rw);
 
 /* Release everything lmm_rw_open_vduse acquired: close descriptors, destroy
  * the vduse and vdpa devices and remove the vhost-vdpa node, so the vduse

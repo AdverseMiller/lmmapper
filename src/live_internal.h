@@ -69,7 +69,7 @@ extern const struct lmm_map_ops lmm_live_map_ops;
 int lmm_live_profile(struct lmm_live *live);
 int lmm_live_running_build_id(unsigned char id[20]);
 int lmm_live_image_symbols(const char *path, const char *const names[LMM_SYM_COUNT], uint64_t values[LMM_SYM_COUNT], unsigned char id[20]);
-int lmm_live_read_layout(const char *path, struct lmm_kernel_layout *layout);
+int lmm_live_discover_layout(struct lmm_live *live);
 int lmm_live_read(struct lmm_live *live, uint64_t address, void *destination, size_t size);
 int lmm_live_write(struct lmm_live *live, uint64_t address, const void *source, size_t size);
 int lmm_live_write_checked(struct lmm_live *live, uint64_t address, const void *source, size_t size);
