@@ -60,8 +60,8 @@ make -C module LLVM=1
 ```
 
 ```sh
-./lmmapper module/hello.ko hello_init 0 0
-./lmmapper module/hello.ko hello_init 0 0 --release
+./lmmapper module/hello.ko init_module 0 0
+./lmmapper module/hello.ko init_module 0 0 --release
 ```
 
 Options may appear in any position.
