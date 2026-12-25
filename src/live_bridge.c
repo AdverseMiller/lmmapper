@@ -30,26 +30,11 @@ int lmm_live_write_checked(struct lmm_live *live, uint64_t address, const void *
     int result;
 
     if (size > sizeof(observed)) return -EMSGSIZE;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step]   checked: writing %zu\n", size);
     result = lmm_live_write(live, address, source, size);
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step]   checked: wrote rc=%d\n", result);
     if (result) return result;
     result = lmm_live_read(live, address, observed, size);
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step]   checked: readback rc=%d\n", result);
     if (result) return result;
     if (memcmp(observed, source, size)) {
-        if (getenv("LMM_STEP")) {
-            size_t first = 0;
-
-            const unsigned char *want = source;
-            const unsigned char *got = observed;
-
-            while (first < size && got[first] == want[first]) first++;
-            fprintf(stderr, "[step]   readback differs at +%zu of %zu at "
-                            "0x%llx: wrote %02x read %02x\n",
-                    first, size, (unsigned long long)address,
-                    want[first], got[first]);
-        }
         return -EIO;
     }
     return 0;
@@ -107,10 +92,6 @@ int lmm_live_invoke(struct lmm_live *live, uint64_t target, uint64_t first, uint
     int restore_result;
 
     if (!live || !live->block_saved || !result) return -EINVAL;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] invoke: block=0x%llx size=%u cb=%u a1=%u a2=%u\n",
-        (unsigned long long)live->block_address, live->layout.restart_size,
-        live->layout.callback_offset, live->layout.first_argument_offset,
-        live->layout.second_argument_offset);
     memcpy(changed, live->original_block, live->layout.restart_size);
     memcpy(changed + live->layout.first_argument_offset, &first, 8);
     memcpy(changed + live->layout.callback_offset, &target, 8);
@@ -119,34 +100,7 @@ int lmm_live_invoke(struct lmm_live *live, uint64_t target, uint64_t first, uint
     if (write_result) return write_result;
     errno = 0;
     observed = syscall(SYS_restart_syscall);
-    if (getenv("LMM_STEP")) {
-        unsigned char seen[LMM_LIVE_BLOCK_MAX] = {0};
-
-        if (lmm_live_read(live, live->block_address, seen,
-                          live->layout.restart_size) == 0)
-            fprintf(stderr, "[step] block at syscall: +0:%016llx +8:%016llx "
-                        "slot=%llu\n",
-                *(const uint64_t *)seen,
-                *(const uint64_t *)(seen + live->layout.first_argument_offset),
-                (unsigned long long)
-                    *(const uint64_t *)(seen +
-                                        live->layout.first_argument_offset));
-    }
     *result = observed == -1 ? -errno : observed;
-    if (getenv("LMM_TRAMPOLINE_TEST") && getenv("LMM_STEP")) {
-        /* Read the block back before it is restored, to see what the kernel
-         * left in the argument slots. */
-        unsigned char seen[LMM_LIVE_BLOCK_MAX] = {0};
-
-        if (lmm_live_read(live, live->block_address, seen,
-                          live->layout.first_argument_offset + 16) == 0) {
-            uint64_t slot = 0;
-
-            memcpy(&slot, seen + live->layout.first_argument_offset, 8);
-            fprintf(stderr, "[step] slot after call = 0x%llx\n",
-                    (unsigned long long)slot);
-        }
-    }
     restore_result = lmm_live_write_checked(live, live->block_address, live->original_block, live->layout.restart_size);
     if (restore_result) return restore_result;
     return 0;
@@ -174,13 +128,8 @@ int lmm_live_bridge_call(struct lmm_live *live, uint64_t target, enum lmm_live_o
     if (operation == LMM_LIVE_ALLOCATE) {
         emit_load(code, &length, 0xb7, live->layout.first_argument_offset);
         code[length++] = 0xbf;
-        {
-            uint32_t type = live->layout.execmem_default;
-            const char *override = getenv("LMM_EXECMEM_TYPE");
-
-            if (override) type = (uint32_t)strtoul(override, NULL, 0);
-            memcpy(code + length, &type, sizeof(type));
-        }
+        memcpy(code + length, &live->layout.execmem_default,
+               sizeof(live->layout.execmem_default));
         length += sizeof(live->layout.execmem_default);
     } else if (operation == LMM_LIVE_TWO_ARGUMENTS) {
         emit_load(code, &length, 0xb7, live->layout.second_argument_offset);
@@ -198,118 +147,9 @@ int lmm_live_bridge_call(struct lmm_live *live, uint64_t target, enum lmm_live_o
      * second half, so the pair is emitted as ff e0. */
     code[length++] = epilogue[0];
     code[length++] = epilogue[1];
-    if (getenv("LMM_VMALLOC_TEST")) {
-        /* Call __vmalloc_node_noprof(size, align, gfp, node, caller) with
-         * every argument but the size supplied as a constant, to tell a
-         * failure of the allocator from a failure of the call. */
-        length = 0;
-        /* The system V ABI puts the arguments in rdi, rsi, rdx, rcx and r8,
-         * in that order, so the size goes in the first and each constant
-         * follows in the next register rather than reusing the first. */
-        emit_load(code, &length, 0xbf, live->layout.first_argument_offset);
-        if (getenv("LMM_STEP"))
-            fprintf(stderr, "[step] first bytes:");
-        for (size_t i = 0; i < 16; i++) fprintf(stderr, " %02x", code[i]);
-        fprintf(stderr, "\n");
-        {
-            const uint32_t align = 4096;
-            const uint32_t gfp = 0xcc0;
-            const int32_t node = -1;
-            const uint64_t caller = 0;
-
-            code[length++] = 0xbe;
-            memcpy(code + length, &align, 4);
-            length += 4;
-            code[length++] = 0xba;
-            memcpy(code + length, &gfp, 4);
-            length += 4;
-            code[length++] = 0xb9;
-            memcpy(code + length, &node, 4);
-            length += 4;
-            /* r8 takes the fifth argument. mov r8, imm32 is 41 b8 plus the
-             * immediate; a bare 41 50 would be push r8 and leave the
-             * register holding whatever the caller had in it. */
-            {
-                uint64_t wide = caller;
-
-                code[length++] = 0x49;
-                code[length++] = 0xb8;
-                memcpy(code + length, &wide, 8);
-                length += 8;
-            }
-        }
-        code[length++] = 0x48;
-        code[length++] = 0xb8;
-        memcpy(code + length, &live->symbols[LMM_SYM_VMAP], 8);
-        length += 8;
-        code[length++] = 0xff;
-        code[length++] = 0xe0;
-    }
-    if (getenv("LMM_TRAMPOLINE_TEST")) {
-        /* Replace the call with a constant so a failure can be attributed to
-         * the trampoline mechanism rather than to the kernel function. */
-        /* Return the first argument slot so the load itself can be checked. */
-
-        /* Copy the argument slot into the next one and then jump to a
-         * kernel function whose return value is known. Reading the slot
-         * back afterwards shows what the kernel actually saw. */
-        length = 0;
-        code[length++] = 0x48;
-        code[length++] = 0x8b;
-        code[length++] = 0x47;
-        code[length++] = (unsigned char)live->layout.first_argument_offset;
-        code[length++] = 0x48;
-        code[length++] = 0x89;
-        code[length++] = 0x47;
-        code[length++] = (unsigned char)(live->layout.first_argument_offset + 8);
-        code[length++] = 0x48;
-        code[length++] = 0xb8;
-        memcpy(code + length, &live->symbols[LMM_SYM_RESTART], 8);
-        length += 8;
-        code[length++] = 0xff;
-        code[length++] = 0xe0;
-        fprintf(stderr, "[step] arg-load test\n");
-    }
     if (length > live->rw.scratch_size) return -EOVERFLOW;
-    if (getenv("LMM_STEP"))
-        fprintf(stderr, "[step] trampoline %zu bytes at 0x%llx\n", length,
-                (unsigned long long)live->scratch_address);
-    if (getenv("LMM_STEP") && getenv("LMM_VMALLOC_TEST")) {
-        unsigned char seen[LMM_LIVE_BLOCK_MAX] = {0};
-
-        /* Show the block as it is about to be written, so a bad slot can be
-         * told apart from a bad read. */
-        memcpy(seen, live->original_block, live->layout.restart_size);
-        memcpy(seen + live->layout.first_argument_offset, &first, 8);
-        memcpy(seen + live->layout.callback_offset, &target, 8);
-        fprintf(stderr, "[step] block before call:");
-        for (size_t i = 0; i < live->layout.restart_size; i += 8) {
-            uint64_t word = 0;
-
-            memcpy(&word, seen + i, 8);
-            fprintf(stderr, " +%zu:%016llx", i, (unsigned long long)word);
-        }
-        fprintf(stderr, "\n");
-    }
     write_result = lmm_live_write_checked(live, live->scratch_address, code, length);
     if (write_result) return write_result;
-    if (getenv("LMM_STEP")) {
-        fprintf(stderr, "[step] code:");
-        for (size_t i = 0; i < length; i++) fprintf(stderr, " %02x", code[i]);
-        fprintf(stderr, "\n");
-    }
-    if (getenv("LMM_STEP")) {
-        unsigned char back[LMM_LIVE_SCRATCH_SIZE] = {0};
-
-        lmm_live_read(live, live->scratch_address, back, sizeof back);
-        fprintf(stderr, "[step] scratch=0x%llx len=%zu %s\n        want:",
-                (unsigned long long)live->scratch_address, length,
-                memcmp(code, back, length) ? "MISMATCH" : "match");
-        for (size_t i = 0; i < length; i++) fprintf(stderr, " %02x", code[i]);
-        fprintf(stderr, "\n        got:");
-        for (size_t i = 0; i < length; i++) fprintf(stderr, " %02x", back[i]);
-        fprintf(stderr, "\n");
-    }
     return lmm_live_invoke(live, live->scratch_address, first, second, result);
 }
 
@@ -390,12 +230,8 @@ int lmm_live_close(struct lmm_live *live) {
     int next;
 
     if (!live) return 0;
-    if (getenv("LMM_STEP")) fprintf(stderr, "[step] close: pte_changed=%d\n",
-                                    (int)live->pte_changed);
     if (live->pte_changed) {
         next = lmm_live_write_checked(live, live->pte_address, &live->original_pte, 8);
-        if (getenv("LMM_STEP"))
-            fprintf(stderr, "[step] close: pte restored rc=%d\n", next);
         if (next && !result) result = next;
         if (!next && live->block_saved) {
             int64_t ignored;
@@ -412,8 +248,6 @@ int lmm_live_close(struct lmm_live *live) {
         next = lmm_live_write_checked(live, live->block_address, live->original_block, live->layout.restart_size);
         if (next && !result) result = next;
     }
-    if (getenv("LMM_STEP"))
-        fprintf(stderr, "[step] close: state restored result=%d\n", result);
     if (result) return result;
     if (live->signals_blocked) sigprocmask(SIG_SETMASK, &live->signals, NULL);
     if (live->pinned) sched_setaffinity(0, sizeof(live->affinity), &live->affinity);
@@ -449,48 +283,39 @@ int lmm_live_open_with_rw(struct lmm_rw *rw, struct lmm_live **out, struct lmm_m
         goto fail;
     }
     live->scratch_address = live->rw.scratch_address;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] profile\n"); result = lmm_live_profile(live);
+result = lmm_live_profile(live);
     if (result) goto fail;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] physmask\n"); result = physical_mask(&live->physical_mask);
+result = physical_mask(&live->physical_mask);
     if (result) goto fail;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] read_page_offset\n"); result = lmm_live_read_word(live, live->symbols[LMM_SYM_PAGE_OFFSET], &live->direct_map);
+result = lmm_live_read_word(live, live->symbols[LMM_SYM_PAGE_OFFSET], &live->direct_map);
     if (result) goto fail;
     live->pgdir_shift = 39;
     if (live->symbols[LMM_SYM_PGDIR_SHIFT]) {
         result = lmm_live_read(live, live->symbols[LMM_SYM_PGDIR_SHIFT], &live->pgdir_shift, sizeof(live->pgdir_shift));
         if (result) goto fail;
     }
-    if (getenv("LMM_STEP"))
-        fprintf(stderr, "[step] pgdir_shift=%u\n", live->pgdir_shift);
     if (live->pgdir_shift != 39 && live->pgdir_shift != 48) {
         result = -EOPNOTSUPP;
         goto fail;
     }
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] pin_task\n"); result = pin_task(live);
+result = pin_task(live);
     if (result) goto fail;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] find_task\n"); result = find_current_task(live);
+result = find_current_task(live);
     if (result) goto fail;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] permissions\n"); result = lmm_live_permissions(live, live->scratch_address, &executable, &writable, &live->pte_address, &live->original_pte);
+result = lmm_live_permissions(live, live->scratch_address, &executable, &writable, &live->pte_address, &live->original_pte);
     if (result) goto fail;
-    if (getenv("LMM_STEP"))
-        fprintf(stderr, "[step] perms exec=%d wr=%d pte=0x%llx nx=%d wr_bit=%d\n",
-                executable, writable,
-                (unsigned long long)live->original_pte,
-                !!(live->original_pte & LMM_NX),
-                !!(live->original_pte & LMM_WRITABLE));
     if (executable || !writable || !(live->original_pte & LMM_NX) || !(live->original_pte & LMM_WRITABLE)) {
         result = -EOPNOTSUPP;
         goto fail;
     }
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] save_buffer\n"); result = lmm_live_read(live, live->scratch_address, live->original_buffer, sizeof(live->original_buffer));
+result = lmm_live_read(live, live->scratch_address, live->original_buffer, sizeof(live->original_buffer));
     if (result) goto fail;
     live->buffer_saved = true;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] invoke_tlb\n");
     result = lmm_live_invoke(live, live->symbols[LMM_SYM_FLUSH_TLB], 0, 0, &ignored);
     if (result) goto fail;
     changed_pte = live->original_pte & ~LMM_NX;
     live->pte_changed = true;
-    if(getenv("LMM_STEP"))fprintf(stderr,"[step] write_pte\n"); result = lmm_live_write_checked(live, live->pte_address, &changed_pte, 8);
+result = lmm_live_write_checked(live, live->pte_address, &changed_pte, 8);
     if (result) goto fail;
     result = lmm_live_invoke(live, live->symbols[LMM_SYM_FLUSH_TLB], 0, 0, &ignored);
     if (result) goto fail;

@@ -252,13 +252,6 @@ static int read_kernel_pte(struct vduse_state *st, uint64_t address, uint64_t *e
                                    sizeof entry);
 
         if (result) {
-            if (getenv("LMM_STEP"))
-                fprintf(stderr, "[step] pte level=%d table=0x%llx loc=0x%llx "
-                                "pa=0x%llx rc=%d\n",
-                        level, (unsigned long long)table,
-                        (unsigned long long)location,
-                        (unsigned long long)(location - st->page_offset),
-                        result);
             return result;
         }
         if (!(entry & LMM_PTE_PRESENT)) return -EFAULT;
@@ -350,14 +343,12 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
      * resolve no matter what it named. The frame is chosen by the address we
      * put in the entry, not by the slot, so the two are independent. */
     uint64_t iova = LMM_VDUSE_IOVA;
-    bool traced = getenv("LMM_TRACE") != NULL;
 
     /* Opening the batch also allocates the address space. */
     memset(&message, 0, sizeof message);
     message.type = VHOST_IOTLB_MSG_V2;
     message.msg.type = VHOST_IOTLB_BATCH_BEGIN;
     if (write(st->vhost_fd, &message, sizeof message) < 0) {
-        if (traced) fprintf(stderr, "[trace]   batch_begin %d\n", errno);
         return -errno;
     }
 
@@ -367,11 +358,7 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.msg.type = VHOST_IOTLB_INVALIDATE;
     message.msg.iova = iova;
     message.msg.size = LMM_VDUSE_PAGE;
-    {
-        ssize_t dropped = write(st->vhost_fd, &message, sizeof message);
-
-        if (traced) fprintf(stderr, "[trace]   invalidate %zd\n", dropped);
-    }
+    if (write(st->vhost_fd, &message, sizeof message) < 0) return -errno;
 
     /* The domain fault resolves the page as
      *     pfn_to_page((map->addr + iova - map->start) >> PAGE_SHIFT)
@@ -384,15 +371,9 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.msg.size = LMM_VDUSE_PAGE;
     message.msg.perm = VHOST_ACCESS_RW;
     message.msg.type = VHOST_IOTLB_UPDATE;
-    message.msg.uaddr = (uint64_t)(uintptr_t)st->window + physical;
-    if (traced)
-        fprintf(stderr, "[trace] map_frame phys=0x%llx uaddr=0x%llx\n",
-                (unsigned long long)physical,
-                (unsigned long long)message.msg.uaddr);
-    {
+    message.msg.uaddr = (uint64_t)(uintptr_t)st->window + physical;    {
         ssize_t written = write(st->vhost_fd, &message, sizeof message);
 
-        if (traced) fprintf(stderr, "[trace]   update %zd\n", written);
         if (written < 0) return -errno;
     }
 
@@ -401,7 +382,6 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.type = VHOST_IOTLB_MSG_V2;
     message.msg.type = VHOST_IOTLB_BATCH_END;
     if (write(st->vhost_fd, &message, sizeof message) < 0) {
-        if (traced) fprintf(stderr, "[trace]   batch_end %d\n", errno);
         return -errno;
     }
 
@@ -423,60 +403,10 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
         int mapped = map_frame(st, physical, &iova);
 
         if (mapped < 0) {
-            if (getenv("LMM_TRACE"))
-                fprintf(stderr, "[trace]   map_frame failed %d\n", mapped);
             return -EIO;
         }
     }
-    if (getenv("LMM_VERIFY")) {
-        void *raw = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ, MAP_SHARED,
-                         st->domain_fd, (off_t)iova);
 
-        if (raw == MAP_FAILED)
-            fprintf(stderr, "[verify] phys=0x%llx iova=0x%llx mmap failed %s\n",
-                    (unsigned long long)physical,
-                    (unsigned long long)iova, strerror(errno));
-        else {
-            fprintf(stderr, "[verify] phys=0x%llx iova=0x%llx raw=%02x%02x%02x%02x "
-                            "%02x%02x%02x%02x\n",
-                    (unsigned long long)physical,
-                    (unsigned long long)iova,
-                    ((const unsigned char *)raw)[0],
-                    ((const unsigned char *)raw)[1],
-                    ((const unsigned char *)raw)[2],
-                    ((const unsigned char *)raw)[3],
-                    ((const unsigned char *)raw)[4],
-                    ((const unsigned char *)raw)[5],
-                    ((const unsigned char *)raw)[6],
-                    ((const unsigned char *)raw)[7]);
-            munmap(raw, LMM_VDUSE_PAGE);
-        }
-    }
-    static int write_tests;
-
-    if (getenv("LMM_WRITE_TEST") && write_tests < 3) {
-        unsigned char probe[8] = {0};
-        void *mapping;
-
-        write_tests++;
-
-        if (mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1), probe,
-                        sizeof probe) == 0) {
-            mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                           MAP_SHARED, st->domain_fd, (off_t)iova);
-            if (mapping == MAP_FAILED)
-                say("write-test mmap failed %s", strerror(errno));
-            else {
-                ((unsigned char *)mapping)[physical & 0xfff] ^= 0xff;
-                munmap(mapping, LMM_VDUSE_PAGE);
-                memset(probe, 0, sizeof probe);
-                mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1), probe,
-                            sizeof probe);
-                say("write-test phys=0x%llx stored and read back",
-                    (unsigned long long)physical);
-            }
-        }
-    }
     /* The domain file is indexed by the slot the entry occupies, and the
      * frame's own position inside that slot is added on top. */
     return mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1),
@@ -500,62 +430,17 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
         mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
                        MAP_SHARED, st->domain_fd, (off_t)frame);
         if (mapping == MAP_FAILED) {
-            if (getenv("LMM_TRACE"))
-                fprintf(stderr, "[trace]   domain mmap off=0x%llx failed %d\n",
-                        (unsigned long long)frame, errno);
             return -errno;
         }
         mapping = (char *)mapping + (iova - frame) + offset;
     }
-    if (getenv("LMM_ZERO_OFFSET")) offset = 0;
-    if (getenv("LMM_BUMP_OFFSET")) offset += strtoull(getenv("LMM_BUMP_OFFSET"), NULL, 0);
-    if (getenv("LMM_DUMP") && st == g_vduse) {
-        const unsigned char *base = (const unsigned char *)mapping;
-        size_t i;
-
-        fprintf(stderr, "[dump] iova=0x%llx off=0x%llx size=%zu\n",
-                (unsigned long long)iova, (unsigned long long)offset, size);
-        for (i = 0; i < 4096; i += 512) {
-            int j;
-
-            fprintf(stderr, "  +%03lx:", (unsigned long)(offset + i));
-            for (j = 0; j < 16; j++) fprintf(stderr, "%02x", base[i + j]);
-            fprintf(stderr, "\n");
-        }
-        lmm_bus_armed = 0;
-        munmap(mapping, LMM_VDUSE_PAGE);
-        return 0;
-    }
 
     /* A frame the domain cannot resolve raises SIGBUS on first touch. Without
      * a guard the kernel would re-deliver it forever. */
-    if (getenv("LMM_TRACE"))
-        fprintf(stderr, "[trace]   reading iova=0x%llx off=0x%llx\n",
-                (unsigned long long)iova, (unsigned long long)offset);
-    if (getenv("LMM_FORCE_READ")) {
-        /* Read through this exact mapping to see whether the frame itself is
-         * at fault or only the store path is. */
-        void *probe = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                           MAP_SHARED, st->domain_fd, (off_t)iova);
-
-        if (probe != MAP_FAILED) {
-            lmm_bus_armed = 1;
-            int bad = sigsetjmp(lmm_bus_jump, 1) != 0;
-
-            fprintf(stderr, "[trace]   forced read of iova=0x%llx %s\n",
-                    (unsigned long long)iova,
-                    bad ? "faulted" : "succeeded");
-            lmm_bus_armed = 0;
-            munmap(probe, LMM_VDUSE_PAGE);
-        }
-    }
     lmm_bus_armed = 1;
     failed = sigsetjmp(lmm_bus_jump, 1) != 0;
     if (!failed) memcpy(dest, mapping, size);
     lmm_bus_armed = 0;
-    if (getenv("LMM_TRACE") && failed)
-        fprintf(stderr, "[trace]   read SIGBUS iova=0x%llx off=0x%llx\n",
-                (unsigned long long)iova, (unsigned long long)offset);
 
     munmap(mapping, LMM_VDUSE_PAGE);
     return failed ? -EIO : 0;
@@ -629,12 +514,6 @@ static int translate_boot(struct vduse_state *st)
 
     st->image_base = text_va;
     st->delta = text_va - physical;
-    if (getenv("LMM_V2P"))
-        fprintf(stderr, "[setup] text_va=0x%llx physical=0x%llx delta=0x%llx "
-                        "image_end=0x%llx\n",
-                (unsigned long long)text_va, (unsigned long long)physical,
-                (unsigned long long)(text_va - physical),
-                (unsigned long long)(text_va + 1));
     st->pgd_va = pgd;
     st->top = pgd;
     {
@@ -656,15 +535,8 @@ static int translate_boot(struct vduse_state *st)
 
         int probe = read_physical(st, frame, &base, sizeof base);
 
-        if (getenv("LMM_V2P"))
-            fprintf(stderr, "[v2p] page_offset_base sym=0x%llx frame=0x%llx rc=%d value=0x%llx\n",
-                    (unsigned long long)page_offset, (unsigned long long)frame,
-                    probe, (unsigned long long)base);
         if (probe < 0 || !base) base = page_offset;
         st->page_offset = base;
-        if (getenv("LMM_V2P"))
-            fprintf(stderr, "[v2p] read page_offset_base -> 0x%llx\n",
-                    (unsigned long long)base);
         ok("direct map starts at 0x%llx", (unsigned long long)base);
     }
 
@@ -794,28 +666,12 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
 {
     uint64_t iova = 0;
     uint64_t table_pa = st->pgd_va - st->delta;
-    bool traced = getenv("LMM_TRACE") != NULL;
 
-    if (traced)
-        fprintf(stderr, "[trace] v2p va=0x%llx po=0x%llx vmemmap=0x%llx\n",
-                (unsigned long long)address,
-                (unsigned long long)st->page_offset,
-                (unsigned long long)st->vmemmap_base);
 
-    if (getenv("LMM_TRACE"))
-        fprintf(stderr, "[trace] v2p request va=0x%llx\n",
-                (unsigned long long)address);
-    if (getenv("LMM_V2P"))
-        fprintf(stderr, "[v2p] va=0x%llx img=0x%llx..0x%llx delta=0x%llx\n",
-                (unsigned long long)address,
-                (unsigned long long)st->image_base,
-                (unsigned long long)st->image_end,
-                (unsigned long long)st->delta);
 
     /* The kernel image is mapped one-to-one at its physical load address. */
     if (address >= st->image_base && address < st->image_end) {
         *pa_out = address - st->delta;
-        if (traced) fprintf(stderr, "[trace] path=image pa=0x%llx\n", *pa_out);
         return 0;
     }
 
@@ -826,13 +682,9 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
         uint64_t physical = address - st->page_offset;
 
         if (physical >= st->window_size) {
-            if (traced)
-                fprintf(stderr, "[trace] v2p: 0x%llx beyond window\n",
-                        (unsigned long long)physical);
             return -ERANGE;
         }
         *pa_out = physical;
-        if (traced) fprintf(stderr, "[trace] path=direct pa=0x%llx\n", *pa_out);
         return 0;
     }
 
@@ -842,23 +694,15 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
         uint64_t index = (address >> (12 + 9 * (unsigned)level)) & 0x1ff;
 
         if (map_frame(st, table_pa, &iova) < 0) {
-            if (traced) fprintf(stderr, "[trace] map_frame failed\n");
             return -EINVAL;
         }
         if (mapped_read(st, iova, index * 8, &slot, sizeof slot) < 0) {
-            if (traced) fprintf(stderr, "[trace] read_word failed\n");
             return -EIO;
         }
         if (!(slot & 1)) {
-            if (traced) fprintf(stderr, "[trace] slot not present\n");
             return -EINVAL;
         }
 
-        if (traced)
-            fprintf(stderr, "[trace] walk level=%d table=0x%llx idx=%llu "
-                            "slot=0x%llx\n",
-                    level, (unsigned long long)table_pa,
-                    (unsigned long long)index, (unsigned long long)slot);
 
         /* The page-size bit lives inside the low twelve bits, which also
          * carry the permission and status flags, so it has to be read before
@@ -873,7 +717,6 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
 
         if (level == 0) {
             *pa_out = (slot & ~0xfffULL) | (address & 0xfff);
-            if (traced) fprintf(stderr, "[trace] path=walk pa=0x%llx\n", *pa_out);
             return 0;
         }
         /* Only a directory entry can describe a large page; the leaf carries
@@ -882,11 +725,6 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
             unsigned shift = 12 + 9 * (unsigned)level;
 
             *pa_out = slot | (address & ((1ULL << shift) - 1));
-            if (traced)
-                fprintf(stderr, "[trace] path=large level=%d shift=%u "
-                                "slot=0x%llx addr=0x%llx pa=0x%llx\n",
-                        level, shift, (unsigned long long)slot,
-                        (unsigned long long)address, *pa_out);
             return 0;
         }
         table_pa = slot;
@@ -902,10 +740,6 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
     struct vduse_state *st = state;
     size_t done = 0;
 
-    if (getenv("LMM_TRACE"))
-        fprintf(stderr, "[trace] %s va=0x%llx size=%zu\n",
-                writing ? "write" : "read",
-                (unsigned long long)address, size);
 
     while (done < size) {
         uint64_t physical = 0;
@@ -917,18 +751,11 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
         {
             int rc = va_to_pa(st, address + done, &physical);
 
-            if (getenv("LMM_TRACE") && rc < 0)
-                fprintf(stderr, "[trace] va_to_pa va=0x%llx rc=%d\n",
-                        (unsigned long long)(address + done), rc);
             if (rc < 0) return -EINVAL;
         }
 
         /* The vulnerable handler calls pfn_to_page() unchecked, so an address
          * beyond physical RAM would fault on a bogus struct page. */
-        if (getenv("LMM_TRACE"))
-            fprintf(stderr, "[trace]   pa=0x%llx window=0x%llx\n",
-                    (unsigned long long)physical,
-                    (unsigned long long)st->window_size);
         if (physical >= st->window_size) return -ERANGE;
 
         /* One access may not straddle a frame boundary. */
@@ -941,12 +768,6 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
 
         if (map_frame(st, physical, &iova) < 0)
             return -EIO;
-        if (getenv("LMM_TRACE"))
-            fprintf(stderr, "[trace] transfer mapped phys=0x%llx -> iova=0x%llx "
-                            "writing=%d size=%zu within=0x%llx\n",
-                    (unsigned long long)physical,
-                    (unsigned long long)iova, (int)writing, size,
-                    (unsigned long long)(physical & (LMM_VDUSE_PAGE - 1)));
 
         /* The domain file is indexed by absolute address, so name the frame
          * itself rather than the scratch iova the entry happens to use. */
@@ -990,72 +811,28 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
             failed = sigsetjmp(lmm_bus_jump, 1) != 0;
             if (!failed) {
                 unsigned char *dst = (unsigned char *)mapping + within;
-                volatile unsigned char peek;
 
                 /* A load through this same mapping separates a failure of
                  * the store from a failure of the mapping itself. */
-                if (getenv("LMM_TRACE")) {
-                    void *cmp = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
-                                     MAP_SHARED, st->domain_fd, (off_t)iova);
-
-                    if (cmp == MAP_FAILED)
-                        fprintf(stderr, "[trace]   compare mmap failed %d\n", errno);
-                    else {
-                        lmm_bus_armed = 1;
-                        int bad = sigsetjmp(lmm_bus_jump, 1) != 0;
-
-                        if (!bad) {
-                            volatile unsigned char v = ((volatile unsigned char *)cmp)[physical & 0xfff];
-
-                            fprintf(stderr, "[trace]   compare load ok (%02x)\n", v);
-                        } else {
-                            fprintf(stderr, "[trace]   compare load faulted\n");
-                        }
-                        lmm_bus_armed = 0;
-                        munmap(cmp, LMM_VDUSE_PAGE);
-                    }
-                }
                 lmm_bus_armed = 1;
                 if (sigsetjmp(lmm_bus_jump, 1) == 0) {
                     dst[0] = ((const unsigned char *)target)[0];
-                    peek = dst[0];
                     lmm_bus_armed = 0;
-                    if (getenv("LMM_TRACE"))
-                        fprintf(stderr, "[trace]   single-byte store ok (%02x)\n", peek);
                     for (size_t i = 1; i < chunk; i++)
                         dst[i] = ((const unsigned char *)target)[i];
                 } else {
                     lmm_bus_armed = 0;
                     failed = 1;
-                    if (getenv("LMM_TRACE"))
-                        fprintf(stderr, "[trace]   even one byte faulted\n");
                 }
             }
             lmm_bus_armed = 0;
             munmap(mapping, LMM_VDUSE_PAGE);
             if (failed) {
-                if (getenv("LMM_TRACE"))
-                    fprintf(stderr, "[trace]   store SIGBUS phys=0x%llx off=%llu\n",
-                            (unsigned long long)physical,
-                            (unsigned long long)within);
                 return -EIO;
             }
         } else {
             int rc = mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1),
                                  target, chunk);
-            if (getenv("LMM_TRACE"))
-                fprintf(stderr, "[trace]   read iova=0x%llx rc=%d errno=%d\n",
-                        (unsigned long long)iova, rc, rc < 0 ? errno : 0);
-            if (getenv("LMM_TRACE"))
-                fprintf(stderr, "[trace]   frame=0x%llx off=0x%llx "
-                                "bytes %02x%02x%02x%02x\n",
-                        (unsigned long long)(physical &
-                                             ~(uint64_t)(LMM_VDUSE_PAGE - 1)),
-                        (unsigned long long)(physical & (LMM_VDUSE_PAGE - 1)),
-                        ((const unsigned char *)target)[0],
-                        ((const unsigned char *)target)[1],
-                        ((const unsigned char *)target)[2],
-                        ((const unsigned char *)target)[3]);
             if (rc < 0) return -EIO;
         }
         done += chunk;
@@ -1100,9 +877,7 @@ void lmm_vduse_release(void)
     g_vduse = NULL;
 
     st->serving = false;
-    if (getenv("LMM_STEP")) fprintf(stderr, "[step] release: joining server\n");
     if (st->server_up) pthread_join(st->server, NULL);
-    if (getenv("LMM_STEP")) fprintf(stderr, "[step] release: joined\n");
 
     if (st->window) munmap(st->window, st->window_size);
     if (st->window_fd >= 0) close(st->window_fd);
@@ -1338,9 +1113,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
             ok("device accepts ioVA 0x%llx..0x%llx",
                (unsigned long long)range.first,
                (unsigned long long)range.last);
-        else if (getenv("LMM_TRACE"))
-            fprintf(stderr, "[trace] iova range query failed %d\n", errno);
-    }
+        }
 
     /* vhost_vdpa_va_map() resolves uaddr through find_vma(), so the physical
      * addresses we want to name must lie inside a shared file mapping. One
@@ -1436,70 +1209,6 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     st->pgdir_shift = 39;
     /* Sweep the address we name, to find out whether the failure depends on
      * the value rather than on the sequence. */
-    if (getenv("LMM_PROBE_VHOST")) {
-        struct {
-            __u32 type;
-            __u32 asid;
-            struct vhost_iotlb_msg msg;
-        } m;
-
-        for (int pass = 0; pass < 2; pass++) {
-            if (pass == 1) {
-                /* Drop every entry the previous pass installed, so the next
-                 * round starts from an empty address space. */
-                struct {
-                    __u32 type;
-                    __u32 asid;
-                    struct vhost_iotlb_msg msg;
-                } inv;
-
-                memset(&inv, 0, sizeof inv);
-                inv.type = VHOST_IOTLB_MSG_V2;
-                inv.msg.type = VHOST_IOTLB_INVALIDATE;
-                inv.msg.iova = 0;
-                inv.msg.size = ~0ULL;
-                {
-                    ssize_t dropped = write(st->vhost_fd, &inv, sizeof inv);
-
-                    say("probe invalidate all -> %zd", dropped);
-                }
-            }
-            for (uint64_t step = 0; step < 3; step++) {
-                uint64_t uaddr =
-                    (uint64_t)(uintptr_t)st->window + step * (1ULL << 28);
-
-                if (pass == 0) {
-                    memset(&m, 0, sizeof m);
-                    m.type = VHOST_IOTLB_MSG_V2;
-                    m.msg.type = VHOST_IOTLB_BATCH_BEGIN;
-                    {
-                        ssize_t begun = write(st->vhost_fd, &m, sizeof m);
-
-                        (void)begun;
-                    }
-                }
-                memset(&m, 0, sizeof m);
-                m.type = VHOST_IOTLB_MSG_V2;
-                m.msg.type = VHOST_IOTLB_UPDATE;
-                m.msg.iova = LMM_VDUSE_IOVA + step * LMM_VDUSE_PAGE;
-                m.msg.size = LMM_VDUSE_PAGE;
-                m.msg.uaddr = uaddr;
-                m.msg.perm = VHOST_ACCESS_RW;
-                ssize_t written = write(st->vhost_fd, &m, sizeof m);
-
-                say("probe pass=%d iova=0x%llx uaddr=0x%llx -> %zd", pass,
-                    (unsigned long long)m.msg.iova,
-                    (unsigned long long)uaddr, written);
-                if (step == 2 && pass == 0) {
-                    memset(&m, 0, sizeof m);
-                    m.type = VHOST_IOTLB_MSG_V2;
-                    m.msg.type = VHOST_IOTLB_BATCH_END;
-                    say("probe pass=%d batch_end -> %zd", pass,
-                        write(st->vhost_fd, &m, sizeof m));
-                }
-            }
-        }
-    }
 
     if (translate_boot(st) < 0) {
         say("could not recover the kernel image mapping");
@@ -1570,9 +1279,6 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
                 break;
             }
         }
-        if (getenv("LMM_STEP") && st->scratch)
-            fprintf(stderr, "[step] scratch 0x%llx\n",
-                    (unsigned long long)st->scratch);
         if (!st->scratch) return -ENOENT;
     }
     return lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);

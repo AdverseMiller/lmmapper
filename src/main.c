@@ -10,6 +10,14 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     result = lmm_live_command(argc, argv);
 
-    if (result == 2) fprintf(stderr, "Usage: %s <object> <entry> <arg1> <arg2> [--release|--loader]\n", argv[0]);
+    if (result == 2)
+        fprintf(stderr,
+                "Usage: %s <module.ko> <entry> <arg1> <arg2> [options]\n"
+                "  --read=kcore|primitive  where reads come from (default kcore)\n"
+                "  --write=vduse|vuln      vulnerable interface used for writes\n"
+                "  --object=PATH           object the vulnerable interface opens\n"
+                "  --release               free the mapped image afterwards\n"
+                "  --loader                insert through the kernel loader\n",
+                argv[0]);
     return result;
 }

@@ -5,6 +5,18 @@
 #include <stdint.h>
 
 /* The mapper owns execution and allocation. An RW source supplies only kernel virtual-memory transfers and a writable scratch region it is safe to borrow temporarily. */
+/* Where reads come from. Writes always stay on the vulnerability. */
+enum lmm_read_source {
+    LMM_READ_KCORE = 0,/* /proc/kcore where it can be trusted, primitive otherwise */
+    LMM_READ_PRIMITIVE,/* the vulnerability for reads as well */
+};
+
+/* Which vulnerable interface performs the writes. */
+enum lmm_write_backend {
+    LMM_BACKEND_VDUSE = 0,
+    LMM_BACKEND_VULN,
+};
+
 struct lmm_rw_ops {
     int (*read)(void *state, uint64_t address, void *destination, size_t size);
     int (*write)(void *state, uint64_t address, const void *source, size_t size);
@@ -42,10 +54,13 @@ int lmm_rw_set_reader(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *sta
 int lmm_rw_kcore_covers(const struct lmm_rw_ops *ops, void *state,
                         uint64_t address);
 
+/* Opens a write backend and installs the requested read source. */
+int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
+                        enum lmm_write_backend backend, const char *object);
+
 int lmm_rw_open_kcore(const struct lmm_rw_ops **ops, void **state);
 
 /* Example adapter backed by the module/ RW-only test device. */
-int lmm_rw_open_helper(struct lmm_rw *rw);
 
 /* Adapter backed by a manually mapped BPF-LSM program that abuses a verifier
  * bug for the kernel read/write primitive. object_path may be NULL to use the

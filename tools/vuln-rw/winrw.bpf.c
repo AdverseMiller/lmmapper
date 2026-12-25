@@ -4,7 +4,7 @@
  * READ is unbounded: bpf_probe_read_kernel() takes its source as an
  * unsafe_ptr scalar, so no range check applies to it.
  *
- * WRITE has to go through a map value, because the helper's destination is
+ * WRITE has to go through a map value, because the program's destination is
  * ARG_PTR_TO_MEM and the verifier only accepts stack/packet/map-value bases
  * for writable memory - a forged PTR_TO_BTF_ID is rejected outright
  * ("may write into memory pointed by R1 type=trusted_ptr_"). A map value
@@ -102,7 +102,7 @@ int probe(struct file *ctx)
 					 (__u32)(c->len & 63),
 					 (const void *)(unsigned long)c->addr);
 		c->result = *(unsigned long long *)buf.bytes;
-		c->len = (r < 0) ? (unsigned long)(-r) : 0;   /* helper errno */
+		c->len = (r < 0) ? (unsigned long)(-r) : 0;   /* backend errno */
 		return 0;
 	}
 

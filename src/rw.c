@@ -48,23 +48,9 @@ int lmm_rw_read(const struct lmm_rw *rw, uint64_t address, void *destination, si
             !lmm_rw_kcore_covers(source, context, address + offset)) {
             source = rw->ops;
             context = rw->state;
-            if (getenv("LMM_TRACE")) {
-                static unsigned fallbacks;
-
-                if (++fallbacks <= 12)
-                    fprintf(stderr, "[rw] fallback #%u at 0x%llx\n",
-                            fallbacks, (unsigned long long)(address + offset));
-            }
         }
-        if (getenv("LMM_TRACE"))
-            fprintf(stderr, "[rw] read 0x%llx +%zu via %s\n",
-                    (unsigned long long)(address + offset), chunk,
-                    rw->reader && source == rw->ops ? "primitive" : "reader");
         result = source->read(context, address + offset, bytes + offset,
                               chunk);
-        if (getenv("LMM_TRACE"))
-            fprintf(stderr, "[rw] read 0x%llx -> %d\n",
-                    (unsigned long long)(address + offset), result);
         if (result) return result;
         offset += chunk;
     }

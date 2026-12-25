@@ -64,40 +64,86 @@ int lmm_live_command(int argc, char **argv) {
     uint64_t second;
     uint64_t address = 0;
     int64_t answer = 0;
-    bool release;
+    const char *module = NULL;
+    const char *entry = NULL;
+    const char *argument1 = NULL;
+    const char *argument2 = NULL;
+    const char *object = NULL;
+    enum lmm_read_source source = LMM_READ_KCORE;
+    enum lmm_write_backend write_backend = LMM_BACKEND_VDUSE;
+    bool release = false;
+    bool loader = false;
+    int positional = 0;
     int result;
     int close_result;
 
-    if (argc != 5 && argc != 6) return 2;
-    release = argc == 6 && !strcmp(argv[5], "--release");
-    if (argc == 6 && !release && strcmp(argv[5], "--loader")) return 2;
+    /* Options may appear in any position; the four positional arguments are
+     * the module, the entry point to call in it, and its two arguments. */
+    for (int i = 1; i < argc; i++) {
+        if (!strncmp(argv[i], "--read=", 7)) {
+            if (!strcmp(argv[i] + 7, "kcore")) source = LMM_READ_KCORE;
+            else if (!strcmp(argv[i] + 7, "primitive")) source = LMM_READ_PRIMITIVE;
+            else return 2;
+            continue;
+        }
+        if (!strncmp(argv[i], "--write=", 8)) {
+            if (!strcmp(argv[i] + 8, "vduse")) write_backend = LMM_BACKEND_VDUSE;
+            else if (!strcmp(argv[i] + 8, "vuln")) write_backend = LMM_BACKEND_VULN;
+            else return 2;
+            continue;
+        }
+        if (!strcmp(argv[i], "--release")) {
+            release = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--loader")) {
+            loader = true;
+            continue;
+        }
+        if (!strncmp(argv[i], "--object=", 9)) {
+            object = argv[i] + 9;
+            continue;
+        }
+        switch (positional) {
+        case 0: module = argv[i]; break;
+        case 1: entry = argv[i]; break;
+        case 2: argument1 = argv[i]; break;
+        case 3: argument2 = argv[i]; break;
+        default: return 2;
+        }
+        positional++;
+    }
+    if (positional != 4) return 2;
 
-    if (argc == 6 && !strcmp(argv[5], "--loader")) {
-        int loader_result = lmm_loader_load(argv[1]);
+    if (loader) {
+        int loader_result = lmm_loader_load(module);
+
         if (loader_result) {
             fprintf(stderr, "Loader insert failed: %s\n", strerror(-loader_result));
             return 1;
         }
-        printf("Inserted %s through the kernel loader.\n", argv[1]);
+        printf("Inserted %s through the kernel loader.\n", module);
         return 0;
     }
-    if (parse_argument(argv[3], &first) || parse_argument(argv[4], &second)) {
+    if (parse_argument(argument1, &first) || parse_argument(argument2, &second)) {
         fprintf(stderr, "Map arguments must be unsigned integers in decimal or 0x hexadecimal.\n");
         return 2;
     }
-    result = lmm_elf_open(argv[1], &image);
+    result = lmm_elf_open(module, &image);
     if (result) {
         fprintf(stderr, "ELF validation failed: %s\n", strerror(-result));
         return 1;
     }
-    result = lmm_live_open(&live, &backend);
+    result = lmm_live_open_options(&live, &backend, source, write_backend, object);
     if (result) {
         fprintf(stderr, "Live backend unavailable: %s\n", strerror(-result));
-        if (result == -ENOENT) fprintf(stderr, "Check that 'make live-layout' completed for the running kernel and /dev/helper is present.\n");
+        if (result == -ENOENT)
+            fprintf(stderr, "No read/write source is available; check that the "
+                            "backend's prerequisites are loaded.\n");
         lmm_elf_close(&image);
         return 1;
     }
-    result = lmm_map_image(&image, argv[2], first, second, &backend, lmm_kallsyms_resolve, NULL, &address, &answer, &report);
+    result = lmm_map_image(&image, entry, first, second, &backend, lmm_kallsyms_resolve, NULL, &address, &answer, &report);
     if (result) fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n", strerror(-result), report.applied, report.deferred, report.unsupported);
     if (address) {
         printf("[+] mapped image at 0x%016" PRIx64 "\n", address);
@@ -114,11 +160,7 @@ int lmm_live_command(int argc, char **argv) {
         }
     }
     if (address && (!release || result)) printf("Mapped image remains allocated at 0x%016" PRIx64 ".\n", address);
-    if (getenv("LMM_STEP")) fprintf(stderr, "[step] closing backend\n");
     close_result = lmm_live_close(live);
-    if (getenv("LMM_STEP"))
-        fprintf(stderr, "[step] backend closed rc=%d result=%d\n",
-                close_result, result);
     if (close_result) {
         fprintf(stderr, "CRITICAL: bootstrap restoration failed: %s; keep the RW source available and inspect kernel state.\n", strerror(-close_result));
         result = close_result;

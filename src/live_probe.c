@@ -132,21 +132,6 @@ int lmm_live_discover_layout(struct lmm_live *live) {
     if (layout.task_restart_offset < LMM_PROBE_WORD) return -EINVAL;
     layout.task_restart_offset -= LMM_PROBE_WORD;
     layout.callback_offset = LMM_PROBE_WORD;
-    if (getenv("LMM_STEP")) {
-        unsigned char around[LMM_PROBE_WORD * 6] = {0};
-        uint64_t back = layout.task_restart_offset - LMM_PROBE_WORD * 3;
-
-        fprintf(stderr, "[step] callback found at task+%u\n",
-                layout.task_restart_offset);
-        if (lmm_live_read(live, task + back, around, sizeof around) == 0) {
-            for (size_t i = 0; i < sizeof around; i += LMM_PROBE_WORD)
-                fprintf(stderr, "[step]   task+%u: %016llx%s\n",
-                        (unsigned)(back + i),
-                        *(const uint64_t *)(around + i),
-                        back + i == layout.task_restart_offset
-                            ? "  <- callback" : "");
-        }
-    }
     result = find_pid_field(live, task, pid, &layout.task_pid_offset);
     if (result) return result;
 
@@ -178,21 +163,5 @@ int lmm_live_discover_layout(struct lmm_live *live) {
     choose_argument_slots(layout.restart_size, &layout.first_argument_offset, &layout.second_argument_offset);
     layout.execmem_default = 0;
     live->layout = layout;
-    if (getenv("LMM_STEP")) {
-        unsigned char words[160] = {0};
-
-        fprintf(stderr, "[step] layout: restart@%u size=%u cb=%u pid@%u\n",
-                layout.task_restart_offset, layout.restart_size,
-                layout.callback_offset, layout.task_pid_offset);
-        if (lmm_live_read(live, task, words, sizeof words) == 0) {
-            fprintf(stderr, "[step] task head words:\n");
-            for (size_t i = 0; i < sizeof words; i += 8) {
-                uint64_t value = *(const uint64_t *)(words + i);
-
-                fprintf(stderr, "  +%4zu: %016llx\n", i,
-                        (unsigned long long)value);
-            }
-        }
-    }
     return 0;
 }

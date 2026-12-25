@@ -69,12 +69,12 @@ int probe(void *ctx)
 		return 0;
 	}
 
-	/* Plain arbitrary read: the helper's unsafe_ptr arg takes a scalar. */
+	/* Plain arbitrary read: the program's unsafe_ptr arg takes a scalar. */
 	if (c->op == OP_PROBE_READ) {
 		r = bpf_probe_read_kernel(&value, sizeof(value),
 					  (const void *)(unsigned long)c->addr);
 		c->result = value;
-		c->len = (r < 0) ? (uint64_t)(-r) : 0;   /* helper error, if any */
+		c->len = (r < 0) ? (uint64_t)(-r) : 0;   /* backend error, if any */
 		return 0;
 	}
 
