@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2 -g -std=c11 -Wall -Wextra -Wpedantic -Werror
 LIBBPF ?= /usr/src/linux-zen-current/tools/bpf/bpftool/libbpf
-CPPFLAGS += -Iinclude -Imodule/include -I$(LIBBPF)/include -MMD -MP
+CPPFLAGS += -Iinclude -I$(LIBBPF)/include -MMD -MP
 LDFLAGS += -L$(LIBBPF) -lbpf -lelf -lz -lpthread
 KDIR ?= /lib/modules/$(shell uname -r)/build
 KERNEL_MAKE_FLAGS ?= LLVM=1 W=1
