@@ -99,7 +99,11 @@ int lmm_live_command(int argc, char **argv) {
     }
     result = lmm_map_image(&image, argv[2], first, second, &backend, lmm_kallsyms_resolve, NULL, &address, &answer, &report);
     if (result) fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n", strerror(-result), report.applied, report.deferred, report.unsupported);
-    if (address) printf("Mapped image at 0x%016" PRIx64 "; entry result=%" PRId64 " (0x%" PRIx64 ")\n", address, answer, (uint64_t)answer);
+    if (address) {
+        printf("[+] mapped image at 0x%016" PRIx64 "\n", address);
+        printf("[+] driver entry returned %" PRId64 " (0x%" PRIx64 ")\n",
+               answer, (uint64_t)answer);
+    }
     if (!result && release && address) {
         int release_result = lmm_live_release(live);
         if (release_result) {

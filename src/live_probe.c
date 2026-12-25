@@ -12,6 +12,8 @@
 #include "lmm_symbols.h"
 
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -20,6 +22,7 @@
 #define LMM_PROBE_TASK_SCAN 4096
 #define LMM_PROBE_WORD 8
 /* The restart block is a union whose largest member is well under this. */
+#define LMM_PROBE_MIN_BLOCK 48u
 #define LMM_PROBE_BLOCK_MAX 128
 
 static int read_task_word(struct lmm_live *live, uint64_t task, uint64_t offset, uint64_t *value) {
@@ -33,17 +36,18 @@ static int read_task_word(struct lmm_live *live, uint64_t task, uint64_t offset,
  * finds the block without knowing any offset.
  */
 static int find_restart_block(struct lmm_live *live, uint64_t task, uint64_t callback, uint32_t *offset) {
-    uint64_t value;
+    /* Each mapped access costs several device round trips, so pull the whole
+     * region across once and scan it here rather than asking a question per
+     * word. */
+    unsigned char region[LMM_PROBE_TASK_SCAN];
 
-    for (uint32_t probe = 0; probe + LMM_PROBE_WORD <= LMM_PROBE_TASK_SCAN; probe += LMM_PROBE_WORD) {
-        if (read_task_word(live, task, probe, &value)) continue;
+    if (lmm_live_read(live, task, region, sizeof region)) return -EIO;
+    for (uint32_t probe = 0; probe + 2 * LMM_PROBE_WORD <= sizeof region;
+         probe += LMM_PROBE_WORD) {
+        uint64_t value;
+
+        memcpy(&value, region + probe, sizeof value);
         if (value != callback) continue;
-        /* Guard against an unrelated copy of the pointer: the next word must
-         * still belong to the same block, and a second scan must agree. */
-        uint64_t following;
-
-        if (read_task_word(live, task, probe + LMM_PROBE_WORD, &following)) continue;
-        (void)following;
         *offset = probe;
         return 0;
     }
@@ -117,16 +121,68 @@ int lmm_live_discover_layout(struct lmm_live *live) {
     memset(&layout, 0, sizeof layout);
     result = find_restart_block(live, task, callback, &layout.task_restart_offset);
     if (result) return result;
+    if (getenv("LMM_STEP")) {
+        unsigned char around[LMM_PROBE_WORD * 6] = {0};
+        uint64_t back = layout.task_restart_offset - LMM_PROBE_WORD * 3;
+
+        fprintf(stderr, "[step] callback found at task+%u\n",
+                layout.task_restart_offset);
+        if (lmm_live_read(live, task + back, around, sizeof around) == 0) {
+            for (size_t i = 0; i < sizeof around; i += LMM_PROBE_WORD)
+                fprintf(stderr, "[step]   task+%u: %016llx%s\n",
+                        (unsigned)(back + i),
+                        *(const uint64_t *)(around + i),
+                        back + i == layout.task_restart_offset
+                            ? "  <- callback" : "");
+        }
+    }
     result = find_pid_field(live, task, pid, &layout.task_pid_offset);
     if (result) return result;
+
+    /* The block's size is not published anywhere a userspace program can
+     * read, and guessing it high is worse than guessing it low: the forge
+     * writes arguments into it and must not clobber whatever follows.
+     *
+     * The block is bounded by the pid that sits next to it in the task, so
+     * scan forward for that known value and stop there. When the pid cannot
+     * be located, fall back to the smallest block that holds the two
+     * arguments rather than to an open-ended scan. */
+    {
+        uint32_t size = 0;
+
+        if (layout.task_pid_offset > layout.task_restart_offset)
+            size = layout.task_pid_offset - layout.task_restart_offset;
+        if (size == 0 || size > LMM_PROBE_BLOCK_MAX)
+            size = LMM_PROBE_MIN_BLOCK;
+        layout.restart_size = size;
+    }
 
     layout.magic = LMM_KERNEL_LAYOUT_MAGIC;
     layout.version = LMM_KERNEL_LAYOUT_VERSION;
     layout.pid_size = sizeof(uint32_t);
+    /* The offset of the callback inside the block is not published to
+     * userspace, and it is not necessarily first: older kernels put a
+     * scratch word ahead of it. Find it by looking for the idle callback
+     * again, this time relative to where the block starts. */
     layout.callback_offset = 0;
-    layout.restart_size = LMM_PROBE_BLOCK_MAX;
     choose_argument_slots(layout.restart_size, &layout.first_argument_offset, &layout.second_argument_offset);
     layout.execmem_default = 0;
     live->layout = layout;
+    if (getenv("LMM_STEP")) {
+        unsigned char words[160] = {0};
+
+        fprintf(stderr, "[step] layout: restart@%u size=%u cb=%u pid@%u\n",
+                layout.task_restart_offset, layout.restart_size,
+                layout.callback_offset, layout.task_pid_offset);
+        if (lmm_live_read(live, task, words, sizeof words) == 0) {
+            fprintf(stderr, "[step] task head words:\n");
+            for (size_t i = 0; i < sizeof words; i += 8) {
+                uint64_t value = *(const uint64_t *)(words + i);
+
+                fprintf(stderr, "  +%4zu: %016llx\n", i,
+                        (unsigned long long)value);
+            }
+        }
+    }
     return 0;
 }

@@ -10,8 +10,14 @@ int lmm_rw_bind(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *state, ui
     return 0;
 }
 
+/* Reads may be served by a separate source when one has been installed; the
+ * write path always stays on the vulnerability. */
+static const struct lmm_rw_ops *read_ops(const struct lmm_rw *rw) {
+    return rw->reader ? rw->reader : (rw->ops && rw->ops->read ? rw->ops : NULL);
+}
+
 static int valid_transfer(const struct lmm_rw *rw, uint64_t address, const void *buffer, size_t size) {
-    if (!rw || !rw->ops || !rw->ops->read || !rw->ops->write || !rw->max_transfer || !buffer || !size) return -EINVAL;
+    if (!rw || !read_ops(rw) || !rw->ops || !rw->ops->write || !rw->max_transfer || !buffer || !size) return -EINVAL;
     if (address > UINT64_MAX - (size - 1)) return -EOVERFLOW;
     return 0;
 }
@@ -25,7 +31,8 @@ int lmm_rw_read(const struct lmm_rw *rw, uint64_t address, void *destination, si
         size_t chunk = size - offset;
 
         if (chunk > rw->max_transfer) chunk = rw->max_transfer;
-        result = rw->ops->read(rw->state, address + offset, bytes + offset, chunk);
+        result = read_ops(rw)->read(rw->reader ? rw->reader_state : rw->state,
+                                    address + offset, bytes + offset, chunk);
         if (result) return result;
         offset += chunk;
     }
@@ -48,8 +55,16 @@ int lmm_rw_write(const struct lmm_rw *rw, uint64_t address, const void *source, 
     return 0;
 }
 
+int lmm_rw_set_reader(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *state) {
+    if (!rw || !ops || !ops->read) return -EINVAL;
+    rw->reader = ops;
+    rw->reader_state = state;
+    return 0;
+}
+
 void lmm_rw_close(struct lmm_rw *rw) {
     if (!rw) return;
+    if (rw->reader && rw->reader->close) rw->reader->close(rw->reader_state);
     if (rw->ops && rw->ops->close) rw->ops->close(rw->state);
     memset(rw, 0, sizeof(*rw));
 }

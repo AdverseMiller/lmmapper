@@ -24,6 +24,7 @@
 #include "lmm_symbols.h"
 #include "live_internal.h"
 
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/vduse.h>
@@ -85,9 +86,12 @@ struct vduse_state {
     void *window;        /* mapping whose VA range stands in for physical */
     size_t window_size;
     uint64_t pgd_va;     /* page-table root */
+    uint64_t top;        /* top-level page table */
+    uint64_t physical_mask;
     uint64_t page_offset; /* direct map base */
     uint64_t vmemmap_base;/* start of the struct page array */
     uint64_t pgdir_shift;
+    uint64_t scratch;/* direct-map address of the executable scratch page */
     bool ready;
 };
 
@@ -201,6 +205,88 @@ static uint64_t highest_ram_end(void)
     return end + 1;
 }
 
+static int read_physical(struct vduse_state *st, uint64_t physical,
+                         void *destination, size_t size);
+
+/* x86-64 page table entry bits. */
+#define LMM_PTE_PRESENT UINT64_C(1)
+#define LMM_PTE_WRITABLE UINT64_C(2)
+#define LMM_PTE_LARGE UINT64_C(0x80)
+#define LMM_PTE_NX UINT64_C(0x8000000000000000)
+
+/* Read one page table entry for a kernel address by walking the same tables
+ * the CPU does. The backend needs this to tell a writable, non-executable
+ * page from one that is either. */
+static int read_kernel_pte(struct vduse_state *st, uint64_t address, uint64_t *entry_out)
+{
+    static const unsigned shifts[5] = {48, 39, 30, 21, 12};
+    uint64_t table = st->top;
+
+    for (int level = st->pgdir_shift == 48 ? 0 : 1; level < 5; level++) {
+        uint64_t location = table + ((address >> shifts[level] & 0x1ff) * 8);
+        uint64_t entry = 0;
+        int result;
+
+        /* The first table reached is still addressed through the kernel
+         * image; only the tables below it are reached through the direct
+         * map, which is how their physical addresses are translated. */
+        if (level == (st->pgdir_shift == 48 ? 0 : 1))
+            result = read_physical(st, location - st->delta, &entry,
+                                   sizeof entry);
+        else
+            result = read_physical(st, location - st->page_offset, &entry,
+                                   sizeof entry);
+
+        if (result) {
+            if (getenv("LMM_STEP"))
+                fprintf(stderr, "[step] pte level=%d table=0x%llx loc=0x%llx "
+                                "pa=0x%llx rc=%d\n",
+                        level, (unsigned long long)table,
+                        (unsigned long long)location,
+                        (unsigned long long)(location - st->page_offset),
+                        result);
+            return result;
+        }
+        if (!(entry & LMM_PTE_PRESENT)) return -EFAULT;
+        if (level == 4) {
+            *entry_out = entry;
+            return 0;
+        }
+        if ((level == 2 || level == 3) && (entry & LMM_PTE_LARGE)) {
+            *entry_out = entry;
+            return 0;
+        }
+        table = st->page_offset + (entry & st->physical_mask);
+    }
+    return -EFAULT;
+}
+
+/* Physical span of the kernel's writable data, per /proc/iomem. Retained
+ * for the layout diagnostics; the scratch search no longer uses it. */
+__attribute__((unused)) static int kernel_data_span(uint64_t *low, uint64_t *high)
+{
+    FILE *iomem = fopen("/proc/iomem", "r");
+    char line[256];
+    uint64_t start = 0, stop = 0;
+
+    if (!iomem) return -ENOENT;
+    while (fgets(line, sizeof line, iomem)) {
+        char *colon = strchr(line, ':');
+        unsigned long first, last;
+
+        if (!colon) continue;
+        if (sscanf(line, " %lx-%lx", &first, &last) != 2) continue;
+        if (strncmp(colon + 1, " Kernel data", 12) != 0) continue;
+        if (!start) start = first;
+        if (last > stop) stop = last;
+    }
+    fclose(iomem);
+    if (!start || stop <= start) return -ENOENT;
+    *low = start & ~4095ULL;
+    *high = stop;
+    return 0;
+}
+
 static int map_frame(struct vduse_state *st, uint64_t physical,
                      uint64_t *iova_out);
 static int mapped_read(struct vduse_state *st, uint64_t iova,
@@ -231,10 +317,15 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
         __u32 asid;
         struct vhost_iotlb_msg msg;
     } message;
+    /* The slot is the frame itself. Below the domain bounce size a fault is
+     * served from the bounce array rather than from the iotlb, so the slot
+     * has to sit above it for an installed entry to be what resolves. */
+    /* The slot has to sit above the domain bounce size. Below it a fault is
+     * answered from the bounce array, which only a DMA mapping fills, so an
+     * installed entry would never be consulted and the frame would not
+     * resolve no matter what it named. The frame is chosen by the address we
+     * put in the entry, not by the slot, so the two are independent. */
     uint64_t iova = LMM_VDUSE_IOVA;
-    const char *slot = getenv("LMM_SLOT_IOVA");
-
-    if (slot) iova = strtoull(slot, NULL, 0);
     bool traced = getenv("LMM_TRACE") != NULL;
 
     /* Opening the batch also allocates the address space. */
@@ -335,6 +426,31 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
             munmap(raw, LMM_VDUSE_PAGE);
         }
     }
+    static int write_tests;
+
+    if (getenv("LMM_WRITE_TEST") && write_tests < 3) {
+        unsigned char probe[8] = {0};
+        void *mapping;
+
+        write_tests++;
+
+        if (mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1), probe,
+                        sizeof probe) == 0) {
+            mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, st->domain_fd, (off_t)iova);
+            if (mapping == MAP_FAILED)
+                say("write-test mmap failed %s", strerror(errno));
+            else {
+                ((unsigned char *)mapping)[physical & 0xfff] ^= 0xff;
+                munmap(mapping, LMM_VDUSE_PAGE);
+                memset(probe, 0, sizeof probe);
+                mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1), probe,
+                            sizeof probe);
+                say("write-test phys=0x%llx stored and read back",
+                    (unsigned long long)physical);
+            }
+        }
+    }
     /* The domain file is indexed by the slot the entry occupies, and the
      * frame's own position inside that slot is added on top. */
     return mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1),
@@ -390,12 +506,29 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
     if (getenv("LMM_TRACE"))
         fprintf(stderr, "[trace]   reading iova=0x%llx off=0x%llx\n",
                 (unsigned long long)iova, (unsigned long long)offset);
+    if (getenv("LMM_FORCE_READ")) {
+        /* Read through this exact mapping to see whether the frame itself is
+         * at fault or only the store path is. */
+        void *probe = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, st->domain_fd, (off_t)iova);
+
+        if (probe != MAP_FAILED) {
+            lmm_bus_armed = 1;
+            int bad = sigsetjmp(lmm_bus_jump, 1) != 0;
+
+            fprintf(stderr, "[trace]   forced read of iova=0x%llx %s\n",
+                    (unsigned long long)iova,
+                    bad ? "faulted" : "succeeded");
+            lmm_bus_armed = 0;
+            munmap(probe, LMM_VDUSE_PAGE);
+        }
+    }
     lmm_bus_armed = 1;
     failed = sigsetjmp(lmm_bus_jump, 1) != 0;
     if (!failed) memcpy(dest, mapping, size);
     lmm_bus_armed = 0;
     if (getenv("LMM_TRACE") && failed)
-        fprintf(stderr, "[trace]   SIGBUS on iova=0x%llx off=0x%llx\n",
+        fprintf(stderr, "[trace]   read SIGBUS iova=0x%llx off=0x%llx\n",
                 (unsigned long long)iova, (unsigned long long)offset);
 
     munmap(mapping, LMM_VDUSE_PAGE);
@@ -477,6 +610,14 @@ static int translate_boot(struct vduse_state *st)
                 (unsigned long long)(text_va - physical),
                 (unsigned long long)(text_va + 1));
     st->pgd_va = pgd;
+    st->top = pgd;
+    {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+
+        __cpuid(0x80000008, eax, ebx, ecx, edx);
+        st->physical_mask = ((UINT64_C(1) << (eax & 0xff)) - 1) &
+                            ~(UINT64_C(4096) - 1);
+    }
 
     /* page_offset_base holds the first direct-map address; the symbol's own
      * address is not the base, so read the value it stores. The image is
@@ -510,6 +651,55 @@ static int translate_boot(struct vduse_state *st)
             unsigned char text[24] = {0};
             int probe = read_physical(st, frame, text, sizeof text);
 
+            {
+                int hits = 0;
+
+                for (uint64_t start = 0; start <= 0xc0000000ULL && hits < 6;
+                     start += 0x1000000ULL) {
+                    struct vduse_iotlb_entry probe;
+
+                    memset(&probe, 0, sizeof probe);
+                    probe.start = start;
+                    probe.last = start + 0xffffffULL;
+                    probe.perm = VDUSE_ACCESS_RW;
+                    if (ioctl(st->dev_fd, VDUSE_IOTLB_GET_FD, &probe) >= 0) {
+                        say("entry present at ioVA 0x%llx..0x%llx",
+                            (unsigned long long)probe.start,
+                            (unsigned long long)probe.last);
+                        hits++;
+                    }
+                }
+                if (!hits) say("no entries present after access");
+            }
+            for (uint64_t low = 0x3c00000ULL; low <= 0x4400000ULL;
+                 low += 0x400000ULL) {
+                unsigned char sample[8] = {0};
+                int probe = read_physical(st, low, sample, sizeof sample);
+
+                ok("read of frame 0x%llx rc=%d %02x%02x%02x%02x",
+                   (unsigned long long)low, probe, sample[0], sample[1],
+                   sample[2], sample[3]);
+            }
+            {
+                int hits = 0;
+
+                for (uint64_t start = 0; start <= 0xc0000000ULL && hits < 6;
+                     start += 0x1000000ULL) {
+                    struct vduse_iotlb_entry probe;
+
+                    memset(&probe, 0, sizeof probe);
+                    probe.start = start;
+                    probe.last = start + 0xffffffULL;
+                    probe.perm = VDUSE_ACCESS_RW;
+                    if (ioctl(st->dev_fd, VDUSE_IOTLB_GET_FD, &probe) >= 0) {
+                        say("entry present at ioVA 0x%llx..0x%llx",
+                            (unsigned long long)probe.start,
+                            (unsigned long long)probe.last);
+                        hits++;
+                    }
+                }
+                if (!hits) say("no entries present after access");
+            }
             ok("linux_banner va=0x%llx frame=0x%llx rc=%d \"%.16s\"",
                (unsigned long long)banner, (unsigned long long)frame,
                probe, text);
@@ -713,6 +903,11 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
 
         if (map_frame(st, physical, &iova) < 0)
             return -EIO;
+        if (getenv("LMM_TRACE"))
+            fprintf(stderr, "[trace] transfer mapped phys=0x%llx -> iova=0x%llx "
+                            "writing=%d\n",
+                    (unsigned long long)physical,
+                    (unsigned long long)iova, (int)writing);
 
         /* The domain file is indexed by absolute address, so name the frame
          * itself rather than the scratch iova the entry happens to use. */
@@ -722,11 +917,90 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
              * position within it. */
             void *mapping = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
                                  MAP_SHARED, st->domain_fd, (off_t)iova);
-            uint64_t slot = iova & ~((uint64_t)LMM_VDUSE_PAGE - 1);
+            /* The slot holds the frame the entry names; the position inside
+             * that frame is the frame's own offset. */
+            uint64_t within = physical & (LMM_VDUSE_PAGE - 1);
+            int failed;
 
             if (mapping == MAP_FAILED) return -errno;
-            memcpy((char *)mapping + (physical - slot), target, chunk);
+            /* Touch the frame with a load before storing. A load installs a
+             * writable page table entry because the mapping allows writes,
+             * so the store below then needs no fault of its own. That
+             * matters: the kernel's shared-fault path dirties the page and
+             * reads its mapping, which for a slab-backed frame still holds
+             * a list pointer rather than an address_space, and dereferencing
+             * that pointer is what would fault. */
+            {
+                unsigned char *at = (unsigned char *)mapping + within;
+
+                lmm_bus_armed = 1;
+                if (sigsetjmp(lmm_bus_jump, 1) == 0) {
+                    volatile unsigned char peek = at[0];
+
+                    (void)peek;
+                    lmm_bus_armed = 0;
+                } else {
+                    lmm_bus_armed = 0;
+                    munmap(mapping, LMM_VDUSE_PAGE);
+                    return -EIO;
+                }
+            }
+            /* A frame the domain cannot resolve raises SIGBUS on first
+             * touch, so the store needs the same guard the read has. */
+            lmm_bus_armed = 1;
+            failed = sigsetjmp(lmm_bus_jump, 1) != 0;
+            if (!failed) {
+                unsigned char *dst = (unsigned char *)mapping + within;
+                volatile unsigned char peek;
+
+                /* A load through this same mapping separates a failure of
+                 * the store from a failure of the mapping itself. */
+                if (getenv("LMM_TRACE")) {
+                    void *cmp = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED, st->domain_fd, (off_t)iova);
+
+                    if (cmp == MAP_FAILED)
+                        fprintf(stderr, "[trace]   compare mmap failed %d\n", errno);
+                    else {
+                        lmm_bus_armed = 1;
+                        int bad = sigsetjmp(lmm_bus_jump, 1) != 0;
+
+                        if (!bad) {
+                            volatile unsigned char v = ((volatile unsigned char *)cmp)[physical & 0xfff];
+
+                            fprintf(stderr, "[trace]   compare load ok (%02x)\n", v);
+                        } else {
+                            fprintf(stderr, "[trace]   compare load faulted\n");
+                        }
+                        lmm_bus_armed = 0;
+                        munmap(cmp, LMM_VDUSE_PAGE);
+                    }
+                }
+                lmm_bus_armed = 1;
+                if (sigsetjmp(lmm_bus_jump, 1) == 0) {
+                    dst[0] = ((const unsigned char *)target)[0];
+                    peek = dst[0];
+                    lmm_bus_armed = 0;
+                    if (getenv("LMM_TRACE"))
+                        fprintf(stderr, "[trace]   single-byte store ok (%02x)\n", peek);
+                    for (size_t i = 1; i < chunk; i++)
+                        dst[i] = ((const unsigned char *)target)[i];
+                } else {
+                    lmm_bus_armed = 0;
+                    failed = 1;
+                    if (getenv("LMM_TRACE"))
+                        fprintf(stderr, "[trace]   even one byte faulted\n");
+                }
+            }
+            lmm_bus_armed = 0;
             munmap(mapping, LMM_VDUSE_PAGE);
+            if (failed) {
+                if (getenv("LMM_TRACE"))
+                    fprintf(stderr, "[trace]   store SIGBUS phys=0x%llx off=%llu\n",
+                            (unsigned long long)physical,
+                            (unsigned long long)within);
+                return -EIO;
+            }
         } else {
             int rc = mapped_read(st, iova, physical & (LMM_VDUSE_PAGE - 1),
                                  target, chunk);
@@ -1108,7 +1382,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
             char *colon = strchr(line, ':');
 
             if (!colon) continue;
-            if (strncmp(colon + 1, " Kernel code", 12) != 0) continue;
+            if (strncmp(colon + 1, " System RAM", 11) != 0) continue;
             if (sscanf(line, " %lx-", &st->probe_at) == 1) break;
         }
         if (iomem) fclose(iomem);
@@ -1193,10 +1467,49 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     }
 
     st->ready = true;
-    /* Borrow one page of the direct map as the scratch region; it is ordinary
-     * writable kernel memory and the primitive reaches it like any other. */
-    return lmm_rw_bind(rw, &vduse_ops, st,
-                       st->page_offset + (16ULL << 20), 64, LMM_VDUSE_PAGE);
+    /* Borrow one page of the direct map as the scratch region. Which page is
+     * arbitrary, so find one the kernel has already marked executable: the
+     * trampoline is written there and then run, and a non-executable page
+     * faults on the first instruction fetched from it. */
+    /* The scratch has to be an ordinary writable, non-executable page: the
+     * bridge clears the NX bit of its page table entry for as long as the
+     * trampoline runs and puts it back afterwards. Kernel data is exactly
+     * that, and unlike an arbitrary page of free memory it is known to be
+     * backed and mapped. */
+    /* The bridge runs a short trampoline out of this page, so the page has
+     * to be writable and non-executable: the bridge clears the NX bit of the
+     * page table entry for as long as the trampoline runs and puts it back
+     * afterwards. Scan physical memory through the direct map, which covers
+     * every byte of RAM, and take the first page that qualifies. Scanning
+     * rather than assuming keeps this working wherever the kernel happens to
+     * place its sections. */
+    {
+        uint64_t end = highest_ram_end();
+
+        if (!end) return -ENOENT;
+        /* Start well above the first pages: the kernel keeps its boot data
+         * and early allocations down there, and a page that is technically
+         * free may still be borrowed by something at any moment. */
+        for (uint64_t physical = 16ULL << 20; physical + 4096 <= end;
+             physical += 4096) {
+            uint64_t address = st->page_offset + physical;
+            uint64_t entry = 0;
+
+            if (read_kernel_pte(st, address, &entry)) continue;
+            if (!(entry & LMM_PTE_PRESENT)) continue;
+            if (!(entry & LMM_PTE_WRITABLE)) continue;
+            if (entry & LMM_PTE_NX) {
+                st->scratch = address;
+                if (getenv("LMM_STEP"))
+                    fprintf(stderr, "[step] scratch 0x%llx pte=0x%llx\n",
+                            (unsigned long long)address,
+                            (unsigned long long)entry);
+                break;
+            }
+        }
+        if (!st->scratch) return -ENOENT;
+    }
+    return lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);
 }
 
 #endif

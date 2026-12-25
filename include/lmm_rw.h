@@ -14,6 +14,10 @@ struct lmm_rw_ops {
 struct lmm_rw {
     const struct lmm_rw_ops *ops;
     void *state;
+    /* Optional alternate source for reads. Installing one leaves writes on
+     * the vulnerability and moves reads somewhere cheaper. */
+    const struct lmm_rw_ops *reader;
+    void *reader_state;
     uint64_t scratch_address;
     size_t scratch_size;
     size_t max_transfer;
@@ -23,6 +27,17 @@ int lmm_rw_bind(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *state, ui
 int lmm_rw_read(const struct lmm_rw *rw, uint64_t address, void *destination, size_t size);
 int lmm_rw_write(const struct lmm_rw *rw, uint64_t address, const void *source, size_t size);
 void lmm_rw_close(struct lmm_rw *rw);
+
+/* Route reads through a different source, for instance /proc/kcore, which an
+ * integrity lockdown leaves open and which needs no device at all. Writes are
+ * unaffected. Returns -EINVAL when the source cannot read. */
+int lmm_rw_set_reader(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *state);
+
+/* Build a read-only source over /proc/kcore. On success *ops and *state are
+ * filled and the caller hands them to lmm_rw_set_reader(); on failure the
+ * negative errno explains why kcore is unavailable, most often because the
+ * lockdown is at confidentiality level. */
+int lmm_rw_open_kcore(const struct lmm_rw_ops **ops, void **state);
 
 /* Example adapter backed by the module/ RW-only test device. */
 int lmm_rw_open_helper(struct lmm_rw *rw);

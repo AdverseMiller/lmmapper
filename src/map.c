@@ -2,6 +2,7 @@
 
 #include <elf.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,9 +14,14 @@ static int lmm_map_validate(const struct lmm_elf *image) {
         const char *name = lmm_elf_section_name(image, i);
 
         if (!(section->sh_flags & SHF_ALLOC)) continue;
+        if (getenv("LMM_MAPDBG"))
+            fprintf(stderr, "[map] section %s type=%u flags=%#llx align=%llu\n",
+                    name, section->sh_type,
+                    (unsigned long long)section->sh_flags,
+                    (unsigned long long)section->sh_addralign);
         if ((section->sh_flags & SHF_TLS) || ((section->sh_flags & SHF_WRITE) && (section->sh_flags & SHF_EXECINSTR))) return -EOPNOTSUPP;
         if (section->sh_type != SHT_PROGBITS && section->sh_type != SHT_NOBITS && section->sh_type != SHT_NOTE) return -EOPNOTSUPP;
-        if (section->sh_addralign > 4096 || !strcmp(name, ".modinfo") || !strcmp(name, ".gnu.linkonce.this_module")) return -EOPNOTSUPP;
+        if (section->sh_addralign > 4096) return -EOPNOTSUPP;
     }
     return 0;
 }

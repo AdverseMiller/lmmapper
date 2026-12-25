@@ -1,6 +1,8 @@
 #include "live_internal.h"
 
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 static bool is_kernel_page(uint64_t address) {
     return address >= UINT64_C(0xffff800000000000) && !(address & (LMM_LIVE_PAGE_SIZE - 1));
@@ -30,7 +32,23 @@ static int live_allocate(void *context, size_t size, uint64_t *address) {
 
     if (!live || !address || !size || size > LMM_MAP_MAX_IMAGE) return -EINVAL;
     if (live->base) return -EBUSY;
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] execmem_alloc sym=0x%llx type=%u size=%llu\n",
+                (unsigned long long)live->symbols[LMM_SYM_EXECMEM_ALLOC],
+                (unsigned)LMM_LIVE_ALLOCATE, (unsigned long long)size);
+    {
+        const char *forced = getenv("LMM_ALLOC_SIZE");
+
+        if (forced) size = (size_t)strtoull(forced, NULL, 0);
+    }
     result = lmm_live_bridge_call(live, live->symbols[LMM_SYM_EXECMEM_ALLOC], LMM_LIVE_ALLOCATE, size, 0, &answer);
+    if (getenv("LMM_STEP")) {
+        unsigned char slot[8] = {0};
+
+        fprintf(stderr, "[step] execmem_alloc -> rc=%d answer=0x%llx\n",
+                result, (unsigned long long)answer);
+        (void)slot;
+    }
     if (result) return result;
     base = (uint64_t)answer;
     if (!base) return -ENOMEM;

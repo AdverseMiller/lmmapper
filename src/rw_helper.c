@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -75,16 +76,43 @@ int lmm_rw_open_helper(struct lmm_rw *rw) {
     return result;
 }
 
+/* The write path always belongs to the vulnerability. Reads can instead come
+ * from /proc/kcore, which an integrity lockdown leaves open and which needs
+ * no device, so that is the default; --read=vuln keeps them on the primitive
+ * itself, which is what you want when checking the primitive works. */
+static int install_reader(struct lmm_rw *rw, const char *choice) {
+    const struct lmm_rw_ops *ops;
+    void *state;
+    bool prefer_kcore = !choice || !strcmp(choice, "kcore");
+    int result;
+
+    if (choice && !strcmp(choice, "vuln")) return 0;
+    result = lmm_rw_open_kcore(&ops, &state);
+    if (result) {
+        if (prefer_kcore) return result;
+        return 0; /* an explicit vuln choice tolerates kcore being absent */
+    }
+    return lmm_rw_set_reader(rw, ops, state);
+}
+
 int lmm_live_open(struct lmm_live **out, struct lmm_map_backend *backend) {
     struct lmm_rw rw = {0};
     const char *backend_name = getenv("LMM_RW_BACKEND");
+    const char *reader = getenv("LMM_READ_SOURCE");
     int result;
 
     if (!out || !backend) return -EINVAL;
     if (backend_name && !strcmp(backend_name, "vuln"))
         result = lmm_rw_open_vuln(&rw, getenv("LMM_VULN_OBJECT"));
+    else if (backend_name && !strcmp(backend_name, "vduse"))
+        result = lmm_rw_open_vduse(&rw);
     else
         result = lmm_rw_open_helper(&rw);
     if (result) return result;
+    result = install_reader(&rw, reader);
+    if (result) {
+        lmm_rw_close(&rw);
+        return result;
+    }
     return lmm_live_open_with_rw(&rw, out, backend);
 }
