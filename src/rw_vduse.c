@@ -215,6 +215,8 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
 #define LMM_PTE_WRITABLE UINT64_C(2)
 #define LMM_PTE_LARGE UINT64_C(0x80)
 #define LMM_PTE_NX UINT64_C(0x8000000000000000)
+/* Marks a directory entry that describes one large page instead of a table. */
+#define LMM_PTE_LARGE_PAGE UINT64_C(1) << 7
 
 /* Read one page table entry for a kernel address by walking the same tables
  * the CPU does. The backend needs this to tell a writable, non-executable
@@ -848,6 +850,12 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
                     level, (unsigned long long)table_pa,
                     (unsigned long long)index, (unsigned long long)slot);
 
+        /* The page-size bit lives inside the low twelve bits, which also
+         * carry the permission and status flags, so it has to be read before
+         * those are stripped rather than after: testing a bit of the masked
+         * value would be testing part of the physical address. */
+        bool large = (slot & LMM_PTE_LARGE_PAGE) != 0;
+
         /* Keep the physical address field; the next index comes from the
          * virtual address, not from this entry. */
         slot &= ((uint64_t)1 << 52) - 1;
@@ -858,9 +866,9 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
             if (traced) fprintf(stderr, "[trace] path=walk pa=0x%llx\n", *pa_out);
             return 0;
         }
-        /* Only a PUD or PMD can describe a large page; at the PGD the same
-         * bit means something else entirely. */
-        if (level > 0 && level < 3 && (slot & (1ULL << (7 + 3 * (unsigned)level)))) {
+        /* Only a directory entry can describe a large page; the leaf carries
+         * no such bit. */
+        if (level > 0 && large) {
             unsigned shift = 12 + 9 * (unsigned)level;
 
             *pa_out = slot | (address & ((1ULL << shift) - 1));
