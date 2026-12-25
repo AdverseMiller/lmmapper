@@ -108,8 +108,13 @@ static int lmm_map_transfer(const struct lmm_map_backend *backend, const struct 
                             stage->bytes[offset + 2],
                             stage->bytes[offset + 3]);
             }
-            result = -EIO;
-            break;
+            /* Diagnostic only for now: report and continue, so that a
+             * disagreement between the read path and the write path does not
+             * hide whether the module itself is sound. */
+            if (!getenv("LMM_TOLERATE_MISMATCH")) {
+                result = -EIO;
+                break;
+            }
         }
     }
     free(observed);

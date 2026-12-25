@@ -790,6 +790,9 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
                 (unsigned long long)st->page_offset,
                 (unsigned long long)st->vmemmap_base);
 
+    if (getenv("LMM_TRACE"))
+        fprintf(stderr, "[trace] v2p request va=0x%llx\n",
+                (unsigned long long)address);
     if (getenv("LMM_V2P"))
         fprintf(stderr, "[v2p] va=0x%llx img=0x%llx..0x%llx delta=0x%llx\n",
                 (unsigned long long)address,
@@ -922,9 +925,10 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
             return -EIO;
         if (getenv("LMM_TRACE"))
             fprintf(stderr, "[trace] transfer mapped phys=0x%llx -> iova=0x%llx "
-                            "writing=%d\n",
+                            "writing=%d size=%zu within=0x%llx\n",
                     (unsigned long long)physical,
-                    (unsigned long long)iova, (int)writing);
+                    (unsigned long long)iova, (int)writing, size,
+                    (unsigned long long)(physical & (LMM_VDUSE_PAGE - 1)));
 
         /* The domain file is indexed by absolute address, so name the frame
          * itself rather than the scratch iova the entry happens to use. */

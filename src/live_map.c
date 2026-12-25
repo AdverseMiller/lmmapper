@@ -77,11 +77,51 @@ static int live_upload(void *context, uint64_t offset, const void *source, size_
     struct lmm_live *live = context;
 
     if (!live || !live->base || !source || !size || offset > live->size || size > live->size - offset) return -EINVAL;
-    return lmm_live_write(live, live->base + offset, source, size);
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] upload +%zu size=%zu to 0x%llx first=%02x\n",
+                offset, size, (unsigned long long)(live->base + offset),
+                ((const unsigned char *)source)[0]);
+    {
+        int result = lmm_live_write(live, live->base + offset, source, size);
+
+        if (getenv("LMM_STEP")) {
+
+
+            fprintf(stderr, "[step] upload -> %d\n", result);
+            /* Read the frame back through the read path to see whether the
+             * write is visible where the kernel will look for it. */
+            /* Compare at several sizes: a mismatch that depends on the size
+             * points at the transfer loop rather than at the memory. */
+            {
+                bool executable, writable;
+
+                if (lmm_live_permissions(live, live->base + offset, &executable,
+                                         &writable, NULL, NULL) == 0)
+                    fprintf(stderr, "[step]   module page after write: "
+                                    "exec=%d wr=%d\n",
+                            executable, writable);
+            }
+            for (size_t probe = 8; probe <= 8192; probe *= 8) {
+                unsigned char part[8192] = {0};
+
+                if (probe > size) break;
+                if (lmm_live_read(live, live->base + offset, part, probe) == 0)
+                    fprintf(stderr, "[step]   module probe %zu: %02x %02x "
+                                    "(wrote %02x)\n",
+                            probe, part[0], part[1],
+                            ((const unsigned char *)source)[0]);
+            }
+        }
+        return result;
+    }
 }
 
 static int live_read(void *context, uint64_t address, void *destination, size_t size) {
     struct lmm_live *live = context;
+
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[step] live_read 0x%llx +%zu\n",
+                (unsigned long long)address, size);
 
     if (!live || !live->base || !destination || !size || address < live->base || address - live->base > live->size || size > live->size - (address - live->base)) return -EINVAL;
     return lmm_live_read(live, address, destination, size);
@@ -95,6 +135,12 @@ static int live_seal(void *context, size_t executable_size) {
     int result;
 
     if (!live || !live->base || !executable_size || executable_size > live->size || executable_size & (LMM_LIVE_PAGE_SIZE - 1)) return -EINVAL;
+    if (getenv("LMM_SKIP_SEAL")) {
+        if (getenv("LMM_STEP"))
+            fprintf(stderr, "[step] seal skipped for testing\n");
+        live->executable_size = executable_size;
+        return 0;
+    }
     result = lmm_live_bridge_call(live, live->symbols[LMM_SYM_EXECMEM_SEAL], LMM_LIVE_TWO_ARGUMENTS, live->base, executable_size, &answer);
     if (result) return result;
     if (answer) return answer < 0 && answer >= -4095 ? (int)answer : -EIO;
