@@ -70,10 +70,44 @@ static int lmm_map_transfer(const struct lmm_map_backend *backend, const struct 
 
         if (size > LMM_MAP_TRANSFER_CHUNK) size = LMM_MAP_TRANSFER_CHUNK;
         result = backend->ops->upload(backend->state, offset, stage->bytes + offset, size);
-        if (result) break;
+        if (result) {
+            if (getenv("LMM_STEP"))
+                fprintf(stderr, "[map] upload failed at +%zu of %zu: %d\n",
+                        offset, size, result);
+            break;
+        }
         result = backend->ops->read(backend->state, base + offset, observed, size);
-        if (result) break;
+        if (result) {
+            if (getenv("LMM_STEP"))
+                fprintf(stderr, "[map] readback failed at +%zu of %zu: %d\n",
+                        offset, size, result);
+            break;
+        }
         if (memcmp(observed, stage->bytes + offset, size)) {
+            size_t first = 0;
+
+            while (first < size && observed[first] == stage->bytes[offset + first])
+                first++;
+            if (getenv("LMM_STEP")) {
+                unsigned char again[LMM_MAP_TRANSFER_CHUNK] = {0};
+
+                fprintf(stderr, "[map] upload mismatch at stage +%zu (base "
+                                "0x%llx +%zu of %zu): wrote %02x read %02x\n",
+                        offset, (unsigned long long)base, first, size,
+                        stage->bytes[offset + first], observed[first]);
+                /* Read the same bytes a second time to see whether the read
+                 * is stable or the write never landed. */
+                (void)again;
+                if (backend->ops->read(backend->state, base + offset, again,
+                                       size) == 0)
+                    fprintf(stderr, "[map] second read: %02x %02x %02x "
+                                    "%02x (first bytes of stage %02x %02x "
+                                    "%02x %02x)\n",
+                            again[0], again[1], again[2], again[3],
+                            stage->bytes[offset], stage->bytes[offset + 1],
+                            stage->bytes[offset + 2],
+                            stage->bytes[offset + 3]);
+            }
             result = -EIO;
             break;
         }
@@ -120,6 +154,9 @@ int lmm_map_image(const struct lmm_elf *image, const char *entry, uint64_t argum
     }
     result = lmm_map_transfer(backend, &stage, base);
     if (result) goto out;
+    if (getenv("LMM_STEP"))
+        fprintf(stderr, "[map] sealing %zu executable bytes at 0x%llx\n",
+                executable_size, (unsigned long long)base);
     result = backend->ops->seal(backend->state, executable_size);
     if (result) goto out;
     call_attempted = true;

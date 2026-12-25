@@ -83,7 +83,9 @@ static int find_pid_field(struct lmm_live *live, uint64_t task, uint32_t pid, ui
  * because the values are written and consumed inside one restart.
  */
 static void choose_argument_slots(uint32_t block_size, uint32_t *first, uint32_t *second) {
-    uint32_t start = LMM_PROBE_WORD; /* skip the callback pointer */
+    /* The callback occupies one word at the front of the block; the
+     * arguments follow it. */
+    uint32_t start = 2 * LMM_PROBE_WORD;
 
     if (block_size < start + 2 * LMM_PROBE_WORD) {
         *first = start;
@@ -121,6 +123,15 @@ int lmm_live_discover_layout(struct lmm_live *live) {
     memset(&layout, 0, sizeof layout);
     result = find_restart_block(live, task, callback, &layout.task_restart_offset);
     if (result) return result;
+    /* The scan finds the callback, not the block. The kernel hands the
+     * callback a pointer to the start of the block, and a scratch word sits
+     * ahead of the callback, so the block begins one word earlier. Offsets
+     * are taken from there; measuring them from the callback instead would
+     * make the trampoline read the callback's own address as its first
+     * argument. */
+    if (layout.task_restart_offset < LMM_PROBE_WORD) return -EINVAL;
+    layout.task_restart_offset -= LMM_PROBE_WORD;
+    layout.callback_offset = LMM_PROBE_WORD;
     if (getenv("LMM_STEP")) {
         unsigned char around[LMM_PROBE_WORD * 6] = {0};
         uint64_t back = layout.task_restart_offset - LMM_PROBE_WORD * 3;
@@ -164,7 +175,6 @@ int lmm_live_discover_layout(struct lmm_live *live) {
      * userspace, and it is not necessarily first: older kernels put a
      * scratch word ahead of it. Find it by looking for the idle callback
      * again, this time relative to where the block starts. */
-    layout.callback_offset = 0;
     choose_argument_slots(layout.restart_size, &layout.first_argument_offset, &layout.second_argument_offset);
     layout.execmem_default = 0;
     live->layout = layout;

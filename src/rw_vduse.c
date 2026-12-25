@@ -92,6 +92,8 @@ struct vduse_state {
     uint64_t vmemmap_base;/* start of the struct page array */
     uint64_t pgdir_shift;
     uint64_t scratch;/* direct-map address of the executable scratch page */
+    uint64_t mapped_frame;/* frame currently installed in the slot */
+    bool mapped_valid;
     bool ready;
 };
 
@@ -261,10 +263,10 @@ static int read_kernel_pte(struct vduse_state *st, uint64_t address, uint64_t *e
     return -EFAULT;
 }
 
-/* Physical span of the kernel's writable data, per /proc/iomem. Retained
- * for the layout diagnostics; the scratch search no longer uses it. */
-__attribute__((unused)) static int kernel_data_span(uint64_t *low, uint64_t *high)
+/* Physical span of a named section of the kernel image, per /proc/iomem. */
+static int kernel_section_span(const char *label, uint64_t *low, uint64_t *high)
 {
+    size_t label_length = strlen(label);
     FILE *iomem = fopen("/proc/iomem", "r");
     char line[256];
     uint64_t start = 0, stop = 0;
@@ -276,7 +278,7 @@ __attribute__((unused)) static int kernel_data_span(uint64_t *low, uint64_t *hig
 
         if (!colon) continue;
         if (sscanf(line, " %lx-%lx", &first, &last) != 2) continue;
-        if (strncmp(colon + 1, " Kernel data", 12) != 0) continue;
+        if (strncmp(colon + 1, label, label_length) != 0) continue;
         if (!start) start = first;
         if (last > stop) stop = last;
     }
@@ -312,6 +314,16 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
 static int map_frame(struct vduse_state *st, uint64_t physical,
                      uint64_t *iova_out)
 {
+    /* Installing an entry costs four round trips and the frame does not
+     * change between consecutive reads of the same page table, so keep the
+     * current one and only re-install when the target actually differs. */
+    uint64_t frame = physical & ~((uint64_t)LMM_VDUSE_PAGE - 1);
+
+    if (st->mapped_valid && st->mapped_frame == frame) {
+        *iova_out = LMM_VDUSE_IOVA;
+        return 0;
+    }
+
     struct {
         __u32 type;
         __u32 asid;
@@ -381,6 +393,8 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
         return -errno;
     }
 
+    st->mapped_frame = frame;
+    st->mapped_valid = true;
     *iova_out = iova;
     return 0;
 }
@@ -848,7 +862,10 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
 
             *pa_out = slot | (address & ((1ULL << shift) - 1));
             if (traced)
-                fprintf(stderr, "[trace] path=large pa=0x%llx\n", *pa_out);
+                fprintf(stderr, "[trace] path=large level=%d shift=%u "
+                                "slot=0x%llx addr=0x%llx pa=0x%llx\n",
+                        level, shift, (unsigned long long)slot,
+                        (unsigned long long)address, *pa_out);
             return 0;
         }
         table_pa = slot;
@@ -1484,29 +1501,54 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
      * rather than assuming keeps this working wherever the kernel happens to
      * place its sections. */
     {
+        static const char *const sections[] = {" Kernel data", " Kernel bss"};
         uint64_t end = highest_ram_end();
 
         if (!end) return -ENOENT;
-        /* Start well above the first pages: the kernel keeps its boot data
-         * and early allocations down there, and a page that is technically
-         * free may still be borrowed by something at any moment. */
-        for (uint64_t physical = 16ULL << 20; physical + 4096 <= end;
-             physical += 4096) {
-            uint64_t address = st->page_offset + physical;
-            uint64_t entry = 0;
+        /* Look in the kernel's own writable sections first. They are small,
+         * they are mapped for as long as the kernel runs, and they are
+         * writable and non-executable by construction, so a page there is
+         * found in a handful of walks rather than by scanning all of memory
+         * a page at a time. Only if neither yields anything is memory
+         * scanned, and that scan is bounded. */
+        for (unsigned pass = 0; pass < 2 && !st->scratch; pass++) {
+            for (size_t i = 0; i < sizeof sections / sizeof *sections; i++) {
+                uint64_t low = 0, high = 0;
 
-            if (read_kernel_pte(st, address, &entry)) continue;
-            if (!(entry & LMM_PTE_PRESENT)) continue;
-            if (!(entry & LMM_PTE_WRITABLE)) continue;
-            if (entry & LMM_PTE_NX) {
+                if (kernel_section_span(sections[i], &low, &high)) continue;
+                for (uint64_t physical = low; physical + 4096 <= high;
+                     physical += 4096) {
+                    uint64_t address = st->page_offset + physical;
+                    uint64_t entry = 0;
+
+                    if (read_kernel_pte(st, address, &entry)) continue;
+                    if ((entry & (LMM_PTE_PRESENT | LMM_PTE_WRITABLE)) !=
+                        (LMM_PTE_PRESENT | LMM_PTE_WRITABLE)) continue;
+                    if (!(entry & LMM_PTE_NX)) continue;
+                    st->scratch = address;
+                    break;
+                }
+            }
+            if (st->scratch) break;
+            /* Nothing in the kernel's sections qualifies; fall back to a
+             * bounded sweep of memory above the first 16 MiB. */
+            for (uint64_t physical = 16ULL << 20;
+                 physical + 4096 <= end && physical < ((256ULL) << 20);
+                 physical += 4096) {
+                uint64_t address = st->page_offset + physical;
+                uint64_t entry = 0;
+
+                if (read_kernel_pte(st, address, &entry)) continue;
+                if ((entry & (LMM_PTE_PRESENT | LMM_PTE_WRITABLE)) !=
+                    (LMM_PTE_PRESENT | LMM_PTE_WRITABLE)) continue;
+                if (!(entry & LMM_PTE_NX)) continue;
                 st->scratch = address;
-                if (getenv("LMM_STEP"))
-                    fprintf(stderr, "[step] scratch 0x%llx pte=0x%llx\n",
-                            (unsigned long long)address,
-                            (unsigned long long)entry);
                 break;
             }
         }
+        if (getenv("LMM_STEP") && st->scratch)
+            fprintf(stderr, "[step] scratch 0x%llx\n",
+                    (unsigned long long)st->scratch);
         if (!st->scratch) return -ENOENT;
     }
     return lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);

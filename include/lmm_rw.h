@@ -37,6 +37,11 @@ int lmm_rw_set_reader(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *sta
  * filled and the caller hands them to lmm_rw_set_reader(); on failure the
  * negative errno explains why kcore is unavailable, most often because the
  * lockdown is at confidentiality level. */
+/* Whether the kcore reader can be trusted for an address, as opposed to
+ * merely being able to answer for it. */
+int lmm_rw_kcore_covers(const struct lmm_rw_ops *ops, void *state,
+                        uint64_t address);
+
 int lmm_rw_open_kcore(const struct lmm_rw_ops **ops, void **state);
 
 /* Example adapter backed by the module/ RW-only test device. */

@@ -112,6 +112,28 @@ static void kcore_close(void *state) {
     free(source);
 }
 
+/* A segment whose physical address is all ones is described by virtual
+ * address alone: kcore reads it through the kernel's own mapping rather than
+ * through a fixed stretch of memory. Those segments cover the vmalloc area,
+ * and a page there can be re-pointed at different physical frames after
+ * kcore was built, so an answer from one cannot be trusted to reflect the
+ * memory as it is now. Report coverage only for segments backed by real
+ * memory, and let the caller fall back to the primitive for the rest. */
+int lmm_rw_kcore_covers(const struct lmm_rw_ops *ops, void *state,
+                        uint64_t address) {
+    struct kcore_source *source = state;
+
+    if (!ops || !source) return 0;
+    for (size_t i = 0; i < source->header_count; i++) {
+        const Elf64_Phdr *segment = &source->headers[i];
+
+        if (address < segment->p_vaddr) continue;
+        if (address - segment->p_vaddr >= segment->p_filesz) continue;
+        return segment->p_paddr != UINT64_MAX;
+    }
+    return 0;
+}
+
 const struct lmm_rw_ops lmm_rw_kcore_ops = {
     .read = kcore_read,
     .write = NULL,

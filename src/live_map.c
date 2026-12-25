@@ -59,6 +59,9 @@ static int live_allocate(void *context, size_t size, uint64_t *address) {
     else result = 0;
     for (size_t offset = 0; !result && offset < size; offset += LMM_LIVE_PAGE_SIZE) {
         result = lmm_live_permissions(live, base + offset, &executable, &writable, NULL, NULL);
+        if (getenv("LMM_STEP"))
+            fprintf(stderr, "[step] module page +%zu exec=%d wr=%d\n",
+                    offset, executable, writable);
         if (!result && (executable || !writable)) result = -EOPNOTSUPP;
     }
     if (result) {
