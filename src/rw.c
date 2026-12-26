@@ -6,9 +6,19 @@
 #include <string.h>
 
 int lmm_rw_bind(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *state, uint64_t scratch_address, size_t scratch_size, size_t max_transfer) {
+    const struct lmm_rw_ops *reader;
+    void *reader_state;
+
     if (!rw || !ops || !ops->read || !ops->write || !scratch_address || !scratch_size || !max_transfer) return -EINVAL;
     if (scratch_address > UINT64_MAX - (scratch_size - 1)) return -EOVERFLOW;
+
+    /* The read source is installed before a backend is bound, and a backend
+     * borrows it for its own reads, so binding must not discard it. */
+    reader = rw->reader;
+    reader_state = rw->reader_state;
     *rw = (struct lmm_rw) {.ops = ops, .state = state, .scratch_address = scratch_address, .scratch_size = scratch_size, .max_transfer = max_transfer};
+    rw->reader = reader;
+    rw->reader_state = reader_state;
     return 0;
 }
 

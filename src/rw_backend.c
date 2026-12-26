@@ -43,6 +43,12 @@ int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
 
     if (!rw) return -EINVAL;
 
+    /* The read source is installed first: a backend that can reach memory by
+     * virtual address uses it for its own layout discovery and page-table
+     * walks, so one source serves every read rather than one per component. */
+    result = install_reader(rw, source);
+    if (result) return result;
+
     switch (backend) {
     case LMM_BACKEND_VULN:
         result = lmm_rw_open_vuln(rw, object);
@@ -53,9 +59,6 @@ int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
     default:
         return -EINVAL;
     }
-    if (result) return result;
-
-    result = install_reader(rw, source);
     if (result) {
         lmm_rw_close(rw);
         return result;

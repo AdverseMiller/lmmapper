@@ -92,6 +92,13 @@ struct vduse_state {
     uint64_t page_offset; /* direct map base */
     uint64_t vmemmap_base;/* start of the struct page array */
     uint64_t pgdir_shift;
+    /* The read source the interface was opened with, borrowed rather than
+     * owned. It answers reads for kernel virtual addresses, so the layout
+     * discovery and every page-table walk below go through it instead of
+     * faulting the domain, which leaves the primitive doing the one thing
+     * nothing else can: writing. */
+    const struct lmm_rw_ops *reader;
+    void *reader_state;
     uint64_t scratch;/* direct-map address of the executable scratch page */
     uint64_t mapped_frame;/* frame currently installed in the slot */
     bool mapped_valid;
@@ -225,6 +232,8 @@ static uint64_t highest_ram_end(void)
 
 static int read_physical(struct vduse_state *st, uint64_t physical,
                          void *destination, size_t size);
+static int read_kernel(struct vduse_state *st, uint64_t address,
+                       void *destination, size_t size);
 
 /* x86-64 page table entry bits. */
 #define LMM_PTE_PRESENT UINT64_C(1)
@@ -247,15 +256,10 @@ static int read_kernel_pte(struct vduse_state *st, uint64_t address, uint64_t *e
         uint64_t entry = 0;
         int result;
 
-        /* The first table reached is still addressed through the kernel
-         * image; only the tables below it are reached through the direct
-         * map, which is how their physical addresses are translated. */
-        if (level == (st->pgdir_shift == 48 ? 0 : 1))
-            result = read_physical(st, location - st->delta, &entry,
-                                   sizeof entry);
-        else
-            result = read_physical(st, location - st->page_offset, &entry,
-                                   sizeof entry);
+        /* The table is named by a virtual address already, so it can be read
+         * as one; translating it to a physical frame first was only ever
+         * needed because the primitive is indexed by frame. */
+        result = read_kernel(st, location, &entry, sizeof entry);
 
         if (result) {
             return result;
@@ -272,6 +276,25 @@ static int read_kernel_pte(struct vduse_state *st, uint64_t address, uint64_t *e
         table = st->page_offset + (entry & st->physical_mask);
     }
     return -EFAULT;
+}
+
+/* Read kernel memory by virtual address. kcore takes the address as it is,
+ * so a caller holding a virtual address no longer has to translate it to a
+ * physical frame first. Where kcore describes a segment by virtual address
+ * alone its answer can be stale, and those addresses fall back to the
+ * primitive, which translates every time. */
+static int read_kernel(struct vduse_state *st, uint64_t address,
+                       void *destination, size_t size)
+{
+    if (st->reader) {
+        if (lmm_rw_kcore_covers(st->reader, st->reader_state, address)) {
+            return st->reader->read(st->reader_state, address, destination, size);
+        }
+        if (st->page_offset && address >= st->page_offset)
+            return read_physical(st, address - st->page_offset, destination,
+                                 size);
+    }
+    return read_physical(st, address - st->delta, destination, size);
 }
 
 /* Physical span of a named section of the kernel image, per /proc/iomem. */
@@ -404,6 +427,7 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
                          void *destination, size_t size)
 {
     uint64_t iova = 0;
+
 
     /* /dev/mem reaches the same frame through the direct map and needs no
      * virtual area, so once it is unlocked the vulnerable mapping is not
@@ -676,7 +700,6 @@ static int translate_boot(struct vduse_state *st)
  * by walking the page tables, whose root is itself inside the image. */
 static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
 {
-    uint64_t iova = 0;
     uint64_t table_pa = st->pgd_va - st->delta;
 
 
@@ -700,15 +723,17 @@ static int va_to_pa(struct vduse_state *st, uint64_t address, uint64_t *pa_out)
         return 0;
     }
 
-    /* Otherwise walk the page tables. */
+    /* Otherwise walk the page tables. Each entry is read through the
+     * virtual address of the table that holds it: the top one by the address
+     * the kernel gives for it, the rest through the direct-map alias of the
+     * frame the entry above named. */
     for (int level = 3; level >= 0; level--) {
         uint64_t slot = 0;
         uint64_t index = (address >> (12 + 9 * (unsigned)level)) & 0x1ff;
+        uint64_t table_va = level == 3 ? st->pgd_va
+                                       : st->page_offset + table_pa;
 
-        if (map_frame(st, table_pa, &iova) < 0) {
-            return -EINVAL;
-        }
-        if (mapped_read(st, iova, index * 8, &slot, sizeof slot) < 0) {
+        if (read_kernel(st, table_va + index * 8, &slot, sizeof slot) < 0) {
             return -EIO;
         }
         if (!(slot & 1)) {
@@ -970,6 +995,9 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     st->domain_fd = -1;
     st->domain_iova = 0;
     snprintf(st->name, sizeof st->name, "lmm%ld", (long)(getpid() % 9000) + 1000);
+
+    st->reader = rw ? rw->reader : NULL;
+    st->reader_state = rw ? rw->reader_state : NULL;
 
     st->ctl_fd = open("/dev/vduse/control", O_RDWR | O_CLOEXEC);
     if (st->ctl_fd < 0) { free(st); return -errno; }
@@ -1263,8 +1291,13 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         struct lmm_rw bootstrap = {0};
 
         if (!lmm_rw_bind(&bootstrap, &vduse_ops, st, st->page_offset, 64,
-                         LMM_VDUSE_PAGE))
+                         LMM_VDUSE_PAGE)) {
+            /* Reads go through the read source from here on, including the
+             * ones the patches themselves make. Only the writes need the
+             * primitive. */
+            if (st->reader) lmm_rw_set_reader(&bootstrap, st->reader, st->reader_state);
             lmm_devmem_unlock(&bootstrap, &st->devmem);
+        }
     }
 
     /* Borrow one page of the direct map as the scratch region. Which page is
