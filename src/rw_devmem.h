@@ -9,25 +9,26 @@
 /* /dev/mem as a kernel read/write primitive.
  *
  * Two things keep it away from kernel memory under an integrity lockdown, and
- * each needs its own narrow patch, applied through the vulnerability:
+ * both are opened by writing data - no instruction in the kernel is altered,
+ * so nothing depends on a particular compiler output or kernel build.
  *
- *   open_port() in drivers/char/mem.c asks security_locked_down() about
- *   LOCKDOWN_DEV_MEM. The test inside is "active level >= reason", so an
- *   integrity lockdown refuses it. Lowering the lockdown level as a whole
- *   would also un-block kexec, PCI, MSR access, ioports and everything else
- *   above that reason, so instead the single call inside open_port is
- *   neutralised and every other reason is left alone.
+ *   The lockdown level is a plain static in .bss rather than __ro_after_init.
+ *   Writing zero to it lifts every integrity restriction at once. That is
+ *   broader than needed - kexec, PCI, MSR access and ioports come along with
+ *   it - but the level is restored afterwards, and it is the only switch there
+ *   is: the alternative was to neutralise one call inside open_port(), which
+ *   meant patching text.
  *
- *   CONFIG_STRICT_DEVMEM makes devmem_is_allowed() refuse RAM. Replacing that
- *   function's body with "return 1" is the same as building without
- *   STRICT_DEVMEM. It reaches no other driver: its only callers are the
- *   /dev/mem range checks and phys_mem_access_prot_allowed(), which nothing
- *   but the /dev/mem mmap path calls.
+ *   CONFIG_STRICT_DEVMEM makes devmem_is_allowed() refuse RAM. It is compiled
+ *   in and has no switch of its own, but it reaches RAM only through
+ *   region_intersects(), whose match is "(resource->flags & SYSTEM_RAM) ==
+ *   SYSTEM_RAM". struct resource keeps those flags in writable data, so
+ *   clearing the bit on the resources registered directly under
+ *   iomem_resource makes RAM look like device memory.
  *
- * Both patches are located at run time. The call site is found by matching
- * the target of a five byte call against the address kallsyms gives for
- * security_locked_down, and the second is a whole-body replacement, so neither
- * depends on a particular compiler output or kernel build.
+ * Both changes are reversible and are undone on close. While they are in place
+ * page_is_ram() answers no for ordinary memory, so the window should stay as
+ * short as the work allows.
  *
  * Once unlocked, /dev/mem is preferred over the vulnerable mapping for
  * transfers. It reaches memory through the direct map with no virtual area
@@ -40,11 +41,10 @@
 
 struct lmm_devmem;
 
-/* Apply the two patches using the given primitive, then open /dev/mem. On
- * success *out holds an unlocked device; the patches stay in place until
- * lmm_devmem_close(), because the range checks run on every access rather
- * than only at open. Returns a negative errno when the kernel does not look
- * like it has the functions to patch, or /dev/mem cannot be opened. */
+/* Apply the two data changes using the given primitive, then open /dev/mem. On
+ * success *out holds an unlocked device; the changes stay in place until
+ * lmm_devmem_close(), because both are consulted on every access rather than
+ * only at open. Returns a negative errno when /dev/mem cannot be opened. */
 int lmm_devmem_unlock(struct lmm_rw *bootstrap, struct lmm_devmem **out);
 
 /* Transfers must not straddle a page: the kernel walks one page at a time and
@@ -54,10 +54,10 @@ int lmm_devmem_read(struct lmm_devmem *device, uint64_t physical,
 int lmm_devmem_write(struct lmm_devmem *device, uint64_t physical,
                      const void *source, size_t size);
 
-/* Puts both patched words back. The caller should have stopped routing
- * transfers through the device first: /dev/mem cannot write the kernel's own
- * text, which is where one of the two words lives, so these have to travel
- * the primitive that applied them. */
+/* Puts both changes back. The caller should have stopped routing transfers
+ * through the device first: /dev/mem cannot write the kernel's read-only
+ * sections, and although neither change lives there, the primitive that made
+ * them is the one that undoes them. */
 void lmm_devmem_restore(struct lmm_devmem *device);
 
 /* Closes the device and frees it. Safe to call on NULL. */

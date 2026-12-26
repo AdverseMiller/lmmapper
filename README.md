@@ -20,8 +20,8 @@ signature check is never reached.
 - `src/rw_kcore.c` — reads through `/proc/kcore`.
 - `src/rw_vduse.c` — the vulnerability backend: brings up physical memory
   access through a VDUSE domain.
-- `src/rw_devmem.c` — `/dev/mem` as the transfer path, unlocked by two narrow
-  patches to the running kernel.
+- `src/rw_devmem.c` — `/dev/mem` as the transfer path, unlocked by two data
+  words rather than by patching any code.
 - `src/rw_vuln.c` — an alternative vulnerability backend.
 - `src/rw_backend.c` — selects a write backend and a read source.
 - `src/live_*.c` — the runtime side: symbol and layout discovery, the call
@@ -51,24 +51,31 @@ writes, which is useful when checking the primitive itself.
 
 Writes start on the vulnerability, because that is the only way to change
 kernel memory in that mode, and its job is to bring a better primitive up.
-Two small patches to the running kernel unlock `/dev/mem`, after which the
-transfers and the page-table walks that follow them go through it instead:
+Two data words unlock `/dev/mem`, after which the transfers and the
+page-table walks that follow them go through it instead. **No instruction in
+the kernel is altered**, so nothing depends on a compiler's output or on a
+particular kernel build:
 
-- the single `security_locked_down()` call inside `open_port()` is
-  neutralised, so the memory driver may be opened. Lowering the lockdown
-  level instead would also un-block kexec, PCI, MSR access, ioports and
-  everything above that reason, so the call itself is what changes and every
-  other reason is left alone.
-- `devmem_is_allowed()` is reduced to returning one, which is what building
-  without `CONFIG_STRICT_DEVMEM` does. Its only other caller is
-  `phys_mem_access_prot_allowed()`, which nothing but the `/dev/mem` mmap
-  path calls.
+- `kernel_locked_down` is a plain static in `.bss` rather than
+  `__ro_after_init`. Writing zero to it lifts every integrity restriction at
+  once. That is broader than needed — kexec, PCI, MSR access and ioports come
+  along with it — but it is the only switch there is, and the level is put
+  back afterwards.
+- `CONFIG_STRICT_DEVMEM` is compiled in and has no switch of its own, but
+  `devmem_is_allowed()` reaches RAM only through `region_intersects()`, whose
+  match is `(resource->flags & IORESOURCE_SYSTEM_RAM) == IORESOURCE_SYSTEM_RAM`.
+  `struct resource` keeps those flags in ordinary writable data, so clearing
+  the bit makes RAM look like device memory. The whole resource tree has to be
+  walked: the kernel image is registered as a *child* of the System RAM
+  resource, so "Kernel code", "Kernel rodata", "Kernel data" and "Kernel bss"
+  each describe a span of RAM and each would keep refusing its own pages.
 
-Both are located at run time — the call site by matching the target of a call
-against the address kallsyms gives, the other by replacing a whole function
-body — so neither depends on a compiler's output or a kernel build. Unlocking
-is an improvement rather than a requirement: a kernel with neither function
-keeps using the vulnerable mapping.
+Both changes are undone on close, and the undo travels the same primitive
+that made them — which means the read source has to outlive the backend,
+since the backend needs it to put the kernel back.
+
+Unlocking is an improvement rather than a requirement: a kernel where either
+symbol is missing keeps using the vulnerable mapping.
 
 This matters because the vulnerable mapping reaches memory by faulting a
 domain file, and each fault adds to and removes from a page's reverse

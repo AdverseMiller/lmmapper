@@ -92,7 +92,10 @@ int lmm_rw_set_reader(struct lmm_rw *rw, const struct lmm_rw_ops *ops, void *sta
 
 void lmm_rw_close(struct lmm_rw *rw) {
     if (!rw) return;
-    if (rw->reader && rw->reader->close) rw->reader->close(rw->reader_state);
+    /* The backend closes first and the read source second, because putting
+     * the kernel back the way it was is the backend's last job and it may
+     * still need the read source to do it. */
     if (rw->ops && rw->ops->close) rw->ops->close(rw->state);
+    if (rw->reader && rw->reader->close) rw->reader->close(rw->reader_state);
     memset(rw, 0, sizeof(*rw));
 }

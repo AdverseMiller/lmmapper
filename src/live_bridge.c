@@ -248,12 +248,14 @@ int lmm_live_close(struct lmm_live *live) {
         next = lmm_live_write_checked(live, live->block_address, live->original_block, live->layout.restart_size);
         if (next && !result) result = next;
     }
-    if (result) return result;
+    /* The backend has to be closed even when a restore step failed: it holds
+     * the changes that made the kernel writable in the first place, and
+     * leaving those in place would silently alter every later run. */
     if (live->signals_blocked) sigprocmask(SIG_SETMASK, &live->signals, NULL);
     if (live->pinned) sched_setaffinity(0, sizeof(live->affinity), &live->affinity);
     lmm_rw_close(&live->rw);
     free(live);
-    return 0;
+    return result;
 }
 
 int lmm_live_open_with_rw(struct lmm_rw *rw, struct lmm_live **out, struct lmm_map_backend *backend) {

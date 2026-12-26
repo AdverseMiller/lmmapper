@@ -576,73 +576,23 @@ static int translate_boot(struct vduse_state *st)
         ok("direct map starts at 0x%llx", (unsigned long long)base);
     }
 
-    /* Reading a string whose contents are known checks the whole chain. */
+    /* Reading a string whose contents are known checks the whole chain: the
+     * symbol resolution, the image offset and the page table walk together.
+     * It costs one read, and a wrong answer here would otherwise surface much
+     * later as a module that will not run. */
     {
         uint64_t banner = 0;
 
         if (lmm_kallsyms_resolve(NULL, "linux_banner", &banner) == 0 && banner) {
             uint64_t frame = physical + (banner - text_va);
-            unsigned char text[24] = {0};
-            int probe = read_physical(st, frame, text, sizeof text);
+            unsigned char text[16] = {0};
 
-            {
-                int hits = 0;
-
-                for (uint64_t start = 0; start <= 0xc0000000ULL && hits < 6;
-                     start += 0x1000000ULL) {
-                    struct vduse_iotlb_entry probe;
-
-                    memset(&probe, 0, sizeof probe);
-                    probe.start = start;
-                    probe.last = start + 0xffffffULL;
-                    probe.perm = VDUSE_ACCESS_RW;
-                    if (ioctl(st->dev_fd, VDUSE_IOTLB_GET_FD, &probe) >= 0) {
-                        say("entry present at ioVA 0x%llx..0x%llx",
-                            (unsigned long long)probe.start,
-                            (unsigned long long)probe.last);
-                        hits++;
-                    }
-                }
-                if (!hits) say("no entries present after access");
-            }
-            for (uint64_t low = 0x3c00000ULL; low <= 0x4400000ULL;
-                 low += 0x400000ULL) {
-                unsigned char sample[8] = {0};
-                int probe = read_physical(st, low, sample, sizeof sample);
-
-                ok("read of frame 0x%llx rc=%d %02x%02x%02x%02x",
-                   (unsigned long long)low, probe, sample[0], sample[1],
-                   sample[2], sample[3]);
-            }
-            {
-                int hits = 0;
-
-                for (uint64_t start = 0; start <= 0xc0000000ULL && hits < 6;
-                     start += 0x1000000ULL) {
-                    struct vduse_iotlb_entry probe;
-
-                    memset(&probe, 0, sizeof probe);
-                    probe.start = start;
-                    probe.last = start + 0xffffffULL;
-                    probe.perm = VDUSE_ACCESS_RW;
-                    if (ioctl(st->dev_fd, VDUSE_IOTLB_GET_FD, &probe) >= 0) {
-                        say("entry present at ioVA 0x%llx..0x%llx",
-                            (unsigned long long)probe.start,
-                            (unsigned long long)probe.last);
-                        hits++;
-                    }
-                }
-                if (!hits) say("no entries present after access");
-            }
-            ok("linux_banner va=0x%llx frame=0x%llx rc=%d \"%.16s\"",
-               (unsigned long long)banner, (unsigned long long)frame,
-               probe, text);
-            for (size_t off = 0; off < 64; off += 16) {
-                unsigned char more[16] = {0};
-
-                if (read_physical(st, frame + off, more, sizeof more) == 0)
-                    ok("  +0x%02zx \"%.16s\"", off, more);
-            }
+            if (read_physical(st, frame, text, sizeof text) == 0 &&
+                !memcmp(text, "Linux version ", 14))
+                ok("kernel image verified at 0x%llx", (unsigned long long)physical);
+            else
+                say("kernel image did not verify at 0x%llx",
+                    (unsigned long long)physical);
         }
     }
 
