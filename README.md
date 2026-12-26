@@ -18,8 +18,10 @@ signature check is never reached.
 - `src/rw.c` — the read/write interface every backend implements, including
   the choice of read source.
 - `src/rw_kcore.c` — reads through `/proc/kcore`.
-- `src/rw_vduse.c` — the vulnerability backend: reads and writes of physical
-  memory through a VDUSE domain.
+- `src/rw_vduse.c` — the vulnerability backend: brings up physical memory
+  access through a VDUSE domain.
+- `src/rw_devmem.c` — `/dev/mem` as the transfer path, unlocked by two narrow
+  patches to the running kernel.
 - `src/rw_vuln.c` — an alternative vulnerability backend.
 - `src/rw_backend.c` — selects a write backend and a read source.
 - `src/live_*.c` — the runtime side: symbol and layout discovery, the call
@@ -44,10 +46,41 @@ signature check is never reached.
    invoked. The bridge state is restored either way.
 
 Reads come from `/proc/kcore` by default, which integrity lockdown leaves
-open. Writes always go through the vulnerability, since that is the only way
-to change kernel memory in that mode. `--read=primitive` keeps reads on the
-same code that performs the writes, which is useful when checking the
-primitive itself.
+open. `--read=primitive` keeps reads on the same code that performs the
+writes, which is useful when checking the primitive itself.
+
+Writes start on the vulnerability, because that is the only way to change
+kernel memory in that mode, and its job is to bring a better primitive up.
+Two small patches to the running kernel unlock `/dev/mem`, after which the
+transfers and the page-table walks that follow them go through it instead:
+
+- the single `security_locked_down()` call inside `open_port()` is
+  neutralised, so the memory driver may be opened. Lowering the lockdown
+  level instead would also un-block kexec, PCI, MSR access, ioports and
+  everything above that reason, so the call itself is what changes and every
+  other reason is left alone.
+- `devmem_is_allowed()` is reduced to returning one, which is what building
+  without `CONFIG_STRICT_DEVMEM` does. Its only other caller is
+  `phys_mem_access_prot_allowed()`, which nothing but the `/dev/mem` mmap
+  path calls.
+
+Both are located at run time — the call site by matching the target of a call
+against the address kallsyms gives, the other by replacing a whole function
+body — so neither depends on a compiler's output or a kernel build. Unlocking
+is an improvement rather than a requirement: a kernel with neither function
+keeps using the vulnerable mapping.
+
+This matters because the vulnerable mapping reaches memory by faulting a
+domain file, and each fault adds to and removes from a page's reverse
+mapping. Those pages are not the domain's own, so the accounting cannot
+balance and a page that was free can be released twice while it is still on
+the per-CPU free list. `/dev/mem` reaches the same memory through the direct
+map with no virtual area involved, so none of that happens.
+
+One consequence worth knowing: `/dev/mem` writes reach memory through
+`xlate_dev_mem_ptr()`, the direct-map alias, so a page whose alias is
+read-only — the kernel's own text and rodata under `CONFIG_STRICT_KERNEL_RWX`
+— faults on a write. Reads work anywhere.
 
 ## Build and run
 
