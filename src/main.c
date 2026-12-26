@@ -16,6 +16,7 @@ int main(int argc, char **argv) {
                 "  --read=kcore|primitive  where reads come from (default kcore)\n"
                 "  --write=vduse|vuln      vulnerable interface used for writes\n"
                 "  --object=PATH           object the vulnerable interface opens\n"
+                "  --exit=SYMBOL           call this after the entry returns\n"
                 "  --release               free the mapped image afterwards\n"
                 "  --loader                insert through the kernel loader\n",
                 argv[0]);

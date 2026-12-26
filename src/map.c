@@ -88,9 +88,19 @@ static int lmm_map_transfer(const struct lmm_map_backend *backend, const struct 
 }
 
 int lmm_map_image(const struct lmm_elf *image, const char *entry, uint64_t argument1, uint64_t argument2, const struct lmm_map_backend *backend, lmm_symbol_resolver resolver, void *resolver_context, uint64_t *mapped_address, int64_t *call_result, struct lmm_reloc_report *report) {
+    return lmm_map_image_with_exit(image, entry, argument1, argument2, NULL, backend, resolver, resolver_context, mapped_address, call_result, report);
+}
+
+/* A mapped module is never registered with the loader, so nothing will call
+ * its exit function for it. Offering one here lets a module that leaves state
+ * behind - a character device, a sysfs entry - be unwound before the image is
+ * released, which is the only way such a module can be mapped twice without
+ * colliding with what its first instance left in the kernel. */
+int lmm_map_image_with_exit(const struct lmm_elf *image, const char *entry, uint64_t argument1, uint64_t argument2, const char *exit_entry, const struct lmm_map_backend *backend, lmm_symbol_resolver resolver, void *resolver_context, uint64_t *mapped_address, int64_t *call_result, struct lmm_reloc_report *report) {
     struct lmm_stage stage = {0};
     uint64_t base = 0;
     uint64_t entry_offset = 0;
+    uint64_t exit_offset = 0;
     size_t executable_size = 0;
     bool allocated = false;
     bool call_attempted = false;
@@ -130,6 +140,16 @@ int lmm_map_image(const struct lmm_elf *image, const char *entry, uint64_t argum
     call_attempted = true;
     *mapped_address = base;
     result = backend->ops->call(backend->state, entry_offset, argument1, argument2, call_result);
+    if (!result && exit_entry && *exit_entry) {
+        int64_t exit_answer = 0;
+
+        result = lmm_map_entry(image, &stage, exit_entry, &exit_offset);
+        if (result) goto out;
+        /* The entry's own answer is what the caller asked about, so the exit
+         * function's return is kept apart from it; an exit function usually
+         * returns nothing meaningful at all. */
+        result = backend->ops->call(backend->state, exit_offset, 0, 0, &exit_answer);
+    }
 
 out:
     if (allocated && result && !call_attempted) {

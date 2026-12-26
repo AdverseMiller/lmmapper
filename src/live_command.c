@@ -69,6 +69,7 @@ int lmm_live_command(int argc, char **argv) {
     const char *argument1 = NULL;
     const char *argument2 = NULL;
     const char *object = NULL;
+    const char *exit_entry = NULL;
     enum lmm_read_source source = LMM_READ_KCORE;
     enum lmm_write_backend write_backend = LMM_BACKEND_VDUSE;
     bool release = false;
@@ -102,6 +103,10 @@ int lmm_live_command(int argc, char **argv) {
         }
         if (!strncmp(argv[i], "--object=", 9)) {
             object = argv[i] + 9;
+            continue;
+        }
+        if (!strncmp(argv[i], "--exit=", 7)) {
+            exit_entry = argv[i] + 7;
             continue;
         }
         switch (positional) {
@@ -143,7 +148,7 @@ int lmm_live_command(int argc, char **argv) {
         lmm_elf_close(&image);
         return 1;
     }
-    result = lmm_map_image(&image, entry, first, second, &backend, lmm_kallsyms_resolve, NULL, &address, &answer, &report);
+    result = lmm_map_image_with_exit(&image, entry, first, second, exit_entry, &backend, lmm_kallsyms_resolve, NULL, &address, &answer, &report);
     if (result) fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n", strerror(-result), report.applied, report.deferred, report.unsupported);
     if (address) {
         printf("[+] mapped image at 0x%016" PRIx64 "\n", address);

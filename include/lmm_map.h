@@ -28,4 +28,9 @@ struct lmm_map_backend {
 /* Once entry invocation is attempted, the caller owns the allocation even if the call reports an error; the entry may have registered callbacks. Earlier failures release it. */
 int lmm_map_image(const struct lmm_elf *image, const char *entry, uint64_t argument1, uint64_t argument2, const struct lmm_map_backend *backend, lmm_symbol_resolver resolver, void *resolver_context, uint64_t *mapped_address, int64_t *call_result, struct lmm_reloc_report *report);
 
+/* The same, with an optional exit function to call on the same image after the
+ * entry returns. A mapped module is never registered, so nothing else will
+ * call it; pass NULL to leave the module's state in place. */
+int lmm_map_image_with_exit(const struct lmm_elf *image, const char *entry, uint64_t argument1, uint64_t argument2, const char *exit_entry, const struct lmm_map_backend *backend, lmm_symbol_resolver resolver, void *resolver_context, uint64_t *mapped_address, int64_t *call_result, struct lmm_reloc_report *report);
+
 #endif
