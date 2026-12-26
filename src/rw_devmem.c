@@ -33,9 +33,12 @@ struct patched_word {
 
 struct lmm_devmem {
     int descriptor;
-    /* Kept so the patches can be put back: the range checks run on every
-     * access, so restoring them is only safe while something can still write. */
-    struct lmm_rw *bootstrap;
+    /* A copy, not a pointer. The caller's struct lmm_rw is frequently a local
+     * that has already gone out of scope by the time the patches are put
+     * back, and the ops and state inside it outlive that: the operations are
+     * static and the state belongs to the backend. */
+    struct lmm_rw bootstrap;
+    bool have_bootstrap;
     struct patched_word lockdown;
     struct patched_word strict_devmem;
 };
@@ -61,7 +64,11 @@ static int find_call(struct lmm_rw *rw, uint64_t code, uint64_t size,
 
         if (window[index] != 0xe8) continue;
         memcpy(&displacement, window + index + 1, sizeof displacement);
-        computed = code + index + 5 + (uint64_t)displacement;
+        /* The displacement is signed and the callee may sit below the call
+         * site, so widen it arithmetically rather than as an unsigned value:
+         * casting a negative displacement would place the target above the
+         * whole address space. */
+        computed = (int64_t)(code + index + 5) + displacement;
         if (computed == target) {
             *offset = index;
             result = 0;
@@ -77,21 +84,40 @@ static int patch_word(struct lmm_rw *rw, struct patched_word *patched,
                       uint64_t address, const unsigned char *replacement,
                       size_t length)
 {
+    unsigned char current[8];
     int result;
 
     if (!rw || !patched || !address || !replacement || !length) return -EINVAL;
+
+    /* Already applied? Replacing a call with a fixed sequence changes the
+     * displacement of any later call in the same function, so a second run
+     * would otherwise look for a call that has moved and patch the wrong
+     * place. Recognising the replacement makes the patch idempotent. */
+    result = lmm_rw_read(rw, address, current, length);
+    if (result) return result;
+    if (!memcmp(current, replacement, length)) {
+        memcpy(patched->original, replacement, length);
+        patched->address = address;
+        patched->length = length;
+        patched->taken = true;
+        return 0;
+    }
+
+    /* The bytes being replaced are what a later restore has to write back, so
+     * they are kept in their own buffer: reading the result back into the same
+     * place would leave the replacement recorded as the original, and putting
+     * the kernel back would then mean writing the patch again. */
+    unsigned char verify[8];
+
     result = lmm_rw_read(rw, address, patched->original, length);
     if (result) return result;
     result = lmm_rw_write(rw, address, replacement, length);
     if (result) return result;
 
-    /* Read the replacement back before trusting it: a write that silently
-     * went somewhere else would leave /dev/mem apparently working and the
-     * kernel unchanged. */
-    memset(patched->original, 0, sizeof patched->original);
-    result = lmm_rw_read(rw, address, patched->original, length);
+    memset(verify, 0, sizeof verify);
+    result = lmm_rw_read(rw, address, verify, length);
     if (result) return result;
-    if (memcmp(patched->original, replacement, length)) return -EIO;
+    if (memcmp(verify, replacement, length)) return -EIO;
 
     patched->address = address;
     patched->length = length;
@@ -108,9 +134,12 @@ static int patch_open_port(struct lmm_rw *rw, struct patched_word *patched)
     size_t offset = 0;
     int result;
 
-    if (lmm_kallsyms_resolve(NULL, "open_port", &open_port) || !open_port) return -ENOENT;
-    if (lmm_kallsyms_resolve(NULL, "security_locked_down", &locked_down) || !locked_down)
+    if (lmm_kallsyms_resolve(NULL, "open_port", &open_port) || !open_port) {
         return -ENOENT;
+    }
+    if (lmm_kallsyms_resolve(NULL, "security_locked_down", &locked_down) || !locked_down) {
+        return -ENOENT;
+    }
 
     /* open_port is small; a generous window costs one read. */
     result = find_call(rw, open_port, 256, locked_down, &offset);
@@ -139,13 +168,21 @@ int lmm_devmem_unlock(struct lmm_rw *bootstrap, struct lmm_devmem **out)
     if (!device) return -ENOMEM;
     device->descriptor = -1;
 
-    if (patch_open_port(bootstrap, &device->lockdown)) {
-        free(device);
-        return -ENOENT;
+    {
+        int probe = patch_open_port(bootstrap, &device->lockdown);
+
+        if (probe) {
+            free(device);
+            return -ENOENT;
+        }
     }
-    if (patch_devmem_is_allowed(bootstrap, &device->strict_devmem)) {
-        lmm_devmem_close(device);
-        return -ENOENT;
+    {
+        int probe = patch_devmem_is_allowed(bootstrap, &device->strict_devmem);
+
+        if (probe) {
+            lmm_devmem_close(device);
+            return -ENOENT;
+        }
     }
 
     /* Deliberately not O_SYNC: that asks PAT for an uncached mapping and the
@@ -158,7 +195,8 @@ int lmm_devmem_unlock(struct lmm_rw *bootstrap, struct lmm_devmem **out)
         return saved ? -saved : -EIO;
     }
     device->descriptor = descriptor;
-    device->bootstrap = bootstrap;
+    device->bootstrap = *bootstrap;
+    device->have_bootstrap = true;
     *out = device;
     return 0;
 }
@@ -204,26 +242,31 @@ int lmm_devmem_write(struct lmm_devmem *device, uint64_t physical,
     return transfer(device, physical, (void *)source, size, true);
 }
 
-void lmm_devmem_close(struct lmm_devmem *device)
+void lmm_devmem_restore(struct lmm_devmem *device)
 {
-    if (!device) return;
-
-    if (device->descriptor >= 0) close(device->descriptor);
+    if (!device || !device->have_bootstrap) return;
 
     /* Both words go back. The range checks run on every access rather than
-     * only at open, so this has to happen while the primitive that applied
-     * them is still usable; a device whose bootstrap is already gone leaves
-     * them in place, which is harmless but not what a caller would expect. */
-    if (device->bootstrap) {
-        if (device->strict_devmem.taken)
-            lmm_rw_write(device->bootstrap, device->strict_devmem.address,
-                         device->strict_devmem.original,
-                         device->strict_devmem.length);
-        if (device->lockdown.taken)
-            lmm_rw_write(device->bootstrap, device->lockdown.address,
-                         device->lockdown.original, device->lockdown.length);
-        device->bootstrap = NULL;
-    }
+     * only at open, so leaving them in place would keep /dev/mem working for
+     * anything that opens it afterwards. */
+    if (device->strict_devmem.taken)
+        lmm_rw_write(&device->bootstrap, device->strict_devmem.address,
+                     device->strict_devmem.original, device->strict_devmem.length);
+    if (device->lockdown.taken)
+        lmm_rw_write(&device->bootstrap, device->lockdown.address,
+                     device->lockdown.original, device->lockdown.length);
+    device->have_bootstrap = false;
+}
+
+void lmm_devmem_release(struct lmm_devmem *device)
+{
+    if (!device) return;
+    if (device->descriptor >= 0) close(device->descriptor);
     free(device);
 }
 
+void lmm_devmem_close(struct lmm_devmem *device)
+{
+    lmm_devmem_restore(device);
+    lmm_devmem_release(device);
+}

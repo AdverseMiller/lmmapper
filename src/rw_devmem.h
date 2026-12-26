@@ -54,7 +54,16 @@ int lmm_devmem_read(struct lmm_devmem *device, uint64_t physical,
 int lmm_devmem_write(struct lmm_devmem *device, uint64_t physical,
                      const void *source, size_t size);
 
-/* Puts both patched words back and closes the device. Safe to call twice. */
+/* Puts both patched words back. The caller should have stopped routing
+ * transfers through the device first: /dev/mem cannot write the kernel's own
+ * text, which is where one of the two words lives, so these have to travel
+ * the primitive that applied them. */
+void lmm_devmem_restore(struct lmm_devmem *device);
+
+/* Closes the device and frees it. Safe to call on NULL. */
+void lmm_devmem_release(struct lmm_devmem *device);
+
+/* Both of the above, in that order. */
 void lmm_devmem_close(struct lmm_devmem *device);
 
 #endif

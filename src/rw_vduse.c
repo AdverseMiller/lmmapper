@@ -781,12 +781,14 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
         /* With /dev/mem unlocked the transfer never touches the domain, so no
          * page gains or loses a reverse-mapping entry on our account. */
         if (st->devmem) {
+            {
             int rc = writing ? lmm_devmem_write(st->devmem, physical, target, chunk)
                              : lmm_devmem_read(st->devmem, physical, target, chunk);
 
             if (rc) return rc;
             done += chunk;
             continue;
+            }
         }
 
         if (map_frame(st, physical, &iova) < 0)
@@ -880,8 +882,17 @@ static void vduse_close(void *state)
     struct vduse_state *st = state;
 
     if (!st) return;
-    /* Put the patched words back while this primitive can still write them. */
-    lmm_devmem_close(st->devmem);
+    if (st->devmem) {
+        struct lmm_devmem *device = st->devmem;
+
+        /* Stop routing through /dev/mem before putting the words back. One of
+         * them is kernel text, which /dev/mem cannot write because the
+         * direct-map alias of a read-only page is read-only, so the restore
+         * has to travel the vulnerable mapping instead. */
+        st->devmem = NULL;
+        lmm_devmem_restore(device);
+        lmm_devmem_release(device);
+    }
     lmm_vduse_release();
     free(st);
 }
@@ -1027,44 +1038,6 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
              "2>/dev/null", st->name);
     if (system(command)) { /* sysfs nudge; failure is not fatal */ }
     usleep(300000);
-
-    /* Report what the bind actually produced, because "no domain descriptor"
-     * on its own does not distinguish a driver that failed to bind from one
-     * that bound and placed its entry somewhere unexpected. */
-    {
-        char path[320];
-        char value[128];
-        FILE *report;
-
-        snprintf(path, sizeof path,
-                 "/sys/bus/vdpa/devices/%s/driver_override", st->name);
-        report = fopen(path, "r");
-        if (report) {
-            if (fgets(value, sizeof value, report))
-                fprintf(stderr, "[probe] driver_override=%s", value);
-            else
-                fprintf(stderr, "[probe] driver_override empty\n");
-            fclose(report);
-        } else {
-            fprintf(stderr, "[probe] no driver_override node\n");
-        }
-
-        snprintf(path, sizeof path, "/sys/bus/vdpa/devices/%s/driver", st->name);
-        report = fopen(path, "r");
-        if (report) {
-            char target[256];
-            ssize_t length = readlink(path, target, sizeof target - 1);
-
-            if (length > 0) {
-                target[length] = 0;
-                fprintf(stderr, "[probe] bound driver=%s\n",
-                        strrchr(target, '/') ? strrchr(target, '/') + 1 : target);
-            }
-            fclose(report);
-        } else {
-            fprintf(stderr, "[probe] not bound to any driver\n");
-        }
-    }
 
     /* Coherent allocations land high in the ioVA space, so locate the
      * entry instead of assuming it starts at zero. The descriptor comes
@@ -1280,6 +1253,20 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     }
 
     st->ready = true;
+
+    /* Unlock /dev/mem before looking for the scratch page. The search walks
+     * page tables, and every read it makes through the vulnerable mapping
+     * faults a frame; doing it after the unlock keeps those faults off the
+     * domain entirely. The interface only needs somewhere to read and write,
+     * so a placeholder stands in until the real scratch is known. */
+    {
+        struct lmm_rw bootstrap = {0};
+
+        if (!lmm_rw_bind(&bootstrap, &vduse_ops, st, st->page_offset, 64,
+                         LMM_VDUSE_PAGE))
+            lmm_devmem_unlock(&bootstrap, &st->devmem);
+    }
+
     /* Borrow one page of the direct map as the scratch region. Which page is
      * arbitrary, so find one the kernel has already marked executable: the
      * trampoline is written there and then run, and a non-executable page
@@ -1344,17 +1331,11 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         }
         if (!st->scratch) return -ENOENT;
     }
-    {
-        int result = lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);
 
-        if (result) return result;
-
-        /* Unlocking /dev/mem is an improvement rather than a requirement: when
-         * the kernel has neither function to patch, or the device cannot be
-         * opened, the transfers simply stay on the vulnerable mapping. */
-        lmm_devmem_unlock(rw, &st->devmem);
-    }
-    return 0;
+    /* Unlocking /dev/mem is an improvement rather than a requirement: when the
+     * kernel has neither function to patch, or the device cannot be opened,
+     * the transfers simply stay on the vulnerable mapping. */
+    return lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);
 }
 
 #endif
