@@ -21,6 +21,7 @@
 #endif
 
 #include "lmm_rw.h"
+#include "rw_devmem.h"
 #include "lmm_symbols.h"
 #include "live_internal.h"
 
@@ -95,6 +96,11 @@ struct vduse_state {
     uint64_t mapped_frame;/* frame currently installed in the slot */
     bool mapped_valid;
     bool ready;
+    /* Once /dev/mem has been unlocked it carries the transfers instead: it
+     * reaches memory through the direct map with no virtual area involved, so
+     * nothing is added to or removed from a page's reverse mapping. The
+     * vulnerable mapping is then used only to bring it up. */
+    struct lmm_devmem *devmem;
 };
 
 static struct vduse_state *g_vduse;
@@ -398,6 +404,11 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
                          void *destination, size_t size)
 {
     uint64_t iova = 0;
+
+    /* /dev/mem reaches the same frame through the direct map and needs no
+     * virtual area, so once it is unlocked the vulnerable mapping is not
+     * involved in reads at all. */
+    if (st->devmem) return lmm_devmem_read(st->devmem, physical, destination, size);
 
     {
         int mapped = map_frame(st, physical, &iova);
@@ -767,6 +778,17 @@ static int transfer(void *state, uint64_t address, void *buffer, size_t size,
             if (to_page < chunk) chunk = to_page;
         }
 
+        /* With /dev/mem unlocked the transfer never touches the domain, so no
+         * page gains or loses a reverse-mapping entry on our account. */
+        if (st->devmem) {
+            int rc = writing ? lmm_devmem_write(st->devmem, physical, target, chunk)
+                             : lmm_devmem_read(st->devmem, physical, target, chunk);
+
+            if (rc) return rc;
+            done += chunk;
+            continue;
+        }
+
         if (map_frame(st, physical, &iova) < 0)
             return -EIO;
 
@@ -858,6 +880,8 @@ static void vduse_close(void *state)
     struct vduse_state *st = state;
 
     if (!st) return;
+    /* Put the patched words back while this primitive can still write them. */
+    lmm_devmem_close(st->devmem);
     lmm_vduse_release();
     free(st);
 }
@@ -1320,7 +1344,17 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         }
         if (!st->scratch) return -ENOENT;
     }
-    return lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);
+    {
+        int result = lmm_rw_bind(rw, &vduse_ops, st, st->scratch, 64, LMM_VDUSE_PAGE);
+
+        if (result) return result;
+
+        /* Unlocking /dev/mem is an improvement rather than a requirement: when
+         * the kernel has neither function to patch, or the device cannot be
+         * opened, the transfers simply stay on the vulnerable mapping. */
+        lmm_devmem_unlock(rw, &st->devmem);
+    }
+    return 0;
 }
 
 #endif

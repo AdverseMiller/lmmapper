@@ -120,6 +120,14 @@ int lmm_map_image_with_exit(const struct lmm_elf *image, const char *entry, uint
     }
     result = lmm_map_entry(image, &stage, entry, &entry_offset);
     if (result) goto out;
+    /* Resolve the exit function before anything is allocated: a module that
+     * has no exit function is a mistake in the request, and finding that out
+     * after the image has been written and run is a poorer answer than
+     * finding it out first. */
+    if (exit_entry && *exit_entry) {
+        result = lmm_map_entry(image, &stage, exit_entry, &exit_offset);
+        if (result) goto out;
+    }
     result = backend->ops->allocate(backend->state, stage.size, &base);
     if (result) goto out;
     allocated = true;
@@ -143,8 +151,6 @@ int lmm_map_image_with_exit(const struct lmm_elf *image, const char *entry, uint
     if (!result && exit_entry && *exit_entry) {
         int64_t exit_answer = 0;
 
-        result = lmm_map_entry(image, &stage, exit_entry, &exit_offset);
-        if (result) goto out;
         /* The entry's own answer is what the caller asked about, so the exit
          * function's return is kept apart from it; an exit function usually
          * returns nothing meaningful at all. */

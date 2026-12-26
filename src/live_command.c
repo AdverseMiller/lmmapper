@@ -149,7 +149,16 @@ int lmm_live_command(int argc, char **argv) {
         return 1;
     }
     result = lmm_map_image_with_exit(&image, entry, first, second, exit_entry, &backend, lmm_kallsyms_resolve, NULL, &address, &answer, &report);
-    if (result) fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n", strerror(-result), report.applied, report.deferred, report.unsupported);
+    if (result) {
+        /* Name the module: an exit function it does not have is a different
+         * mistake from a bad entry point, and both surface as ENOENT. */
+        if (result == -ENOENT)
+            fprintf(stderr, "Manual map failed: %s has no %s%s%s\n", module, entry,
+                    exit_entry && *exit_entry ? " or " : "",
+                    exit_entry && *exit_entry ? exit_entry : "");
+        else
+            fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n", strerror(-result), report.applied, report.deferred, report.unsupported);
+    }
     if (address) {
         printf("[+] mapped image at 0x%016" PRIx64 "\n", address);
         printf("[+] driver entry returned %" PRId64 " (0x%" PRIx64 ")\n",
