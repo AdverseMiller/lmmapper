@@ -27,7 +27,6 @@
  * resource's flags contain IORESOURCE_SYSTEM_RAM. struct resource keeps those
  * flags in ordinary writable data, so clearing the bit makes RAM look like
  * device memory and /dev/mem will serve it. */
-#define LMM_RESOURCE_START 0
 #define LMM_RESOURCE_FLAGS 24
 #define LMM_RESOURCE_SIBLING 48
 #define LMM_RESOURCE_CHILD 56
