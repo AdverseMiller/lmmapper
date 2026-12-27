@@ -27,10 +27,18 @@
  * resource's flags contain IORESOURCE_SYSTEM_RAM. struct resource keeps those
  * flags in ordinary writable data, so clearing the bit makes RAM look like
  * device memory and /dev/mem will serve it. */
+#define LMM_RESOURCE_START 0
+#define LMM_RESOURCE_END 8
 #define LMM_RESOURCE_FLAGS 24
+#define LMM_RESOURCE_PARENT 40
 #define LMM_RESOURCE_SIBLING 48
 #define LMM_RESOURCE_CHILD 56
 #define LMM_RESOURCE_MAX 256
+
+/* Above any physical address a machine is likely to have, and above the
+ * canonical kernel half of the address space, so a resource field that does
+ * not satisfy it is a field the layout does not put there. */
+#define LMM_PLAUSIBLE_PHYSICAL (1ULL << 52)
 
 #define IORESOURCE_MEM 0x00000200
 #define IORESOURCE_SYSRAM 0x01000000
@@ -77,8 +85,8 @@ static int write_word(struct lmm_rw *bootstrap, uint64_t address, uint32_t value
     return 0;
 }
 
-/* Pointers in a resource are 64 bit, so they cannot travel through a word
- * helper without losing their top half. */
+/* Pointers in a resource, and its bounds, are 64 bit, so they cannot travel
+ * through a word helper without losing their top half. */
 static int read_pointer(struct lmm_rw *bootstrap, uint64_t address, uint64_t *value) {
     if (lmm_rw_read(bootstrap, address, value, sizeof *value)) return -EIO;
     return 0;
@@ -107,12 +115,44 @@ static int unlock_lockdown(struct lmm_rw *bootstrap, struct lmm_devmem *device) 
  * "Kernel rodata", "Kernel data" and "Kernel bss" each describe a span of RAM
  * and each keeps devmem_is_allowed() refusing its own pages. Miss those and
  * /dev/mem opens but every write into the image comes back EPERM. */
+/* The field offsets above are the only thing here that a different kernel
+ * could get wrong, and getting them wrong would write into the wrong field of
+ * a live data structure. So the layout is confirmed first: a child of the
+ * root must point back at the root, and its own bounds must be sane. A kernel
+ * that does not pass keeps using the vulnerable mapping instead. */
+static int resource_layout_is_expected(struct lmm_rw *bootstrap, uint64_t root) {
+    uint64_t child = 0, parent = 0;
+    uint64_t child_start = 0, child_end = 0;
+
+    if (read_pointer(bootstrap, root + LMM_RESOURCE_CHILD, &child)) return -1;
+    /* The root's own child list is the only place a pointer can be hiding at
+     * that offset, and a canonical kernel address is what it should hold. */
+    if (!child || (child >> 48) != 0xffff) return -1;
+
+    /* A child points back at its parent. That is the check that pins the
+     * offsets down: no other field of a resource holds the root's address. */
+    if (read_pointer(bootstrap, child + LMM_RESOURCE_PARENT, &parent)) return -1;
+    if (parent != root) return -1;
+
+    if (read_pointer(bootstrap, child + LMM_RESOURCE_START, &child_start)) return -1;
+    if (read_pointer(bootstrap, child + LMM_RESOURCE_END, &child_end)) return -1;
+    if (child_start > child_end) return -1;
+    if (child_end >= LMM_PLAUSIBLE_PHYSICAL) return -1;
+    return 0;
+}
+
 static int unlock_ram(struct lmm_rw *bootstrap, struct lmm_devmem *device) {
     uint64_t root = 0;
     uint64_t node = 0;
 
     if (lmm_kallsyms_resolve(NULL, "iomem_resource", &root) || !root) return 0;
     if (read_pointer(bootstrap, root + LMM_RESOURCE_CHILD, &node)) return -EIO;
+
+    /* Failing here has to fail the whole unlock, not just this step: the
+     * lockdown level is already lowered, and leaving it lowered while the
+     * resources still refuse RAM would open /dev/mem and then refuse every
+     * address in it. */
+    if (resource_layout_is_expected(bootstrap, root)) return -EINVAL;
     /* Depth first: the sibling is set aside and the child taken next. A
      * sibling chain can loop back on its own head, so the work is bounded
      * rather than trusted to terminate. */
