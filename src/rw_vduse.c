@@ -184,7 +184,9 @@ static void lmm_bus_handler(int signal_number)
 }
 
 /* A crash inside the frame access is far easier to read with a backtrace than
- * as a bare exit status, and it costs nothing when nothing goes wrong. */
+ * as a bare exit status, and it costs nothing when nothing goes wrong. The
+ * device still has to be released: a run that dies here otherwise leaves its
+ * vdpa device behind for ever. */
 static void lmm_fault_handler(int signal_number, siginfo_t *info, void *context)
 {
     void *stack[32];
@@ -195,7 +197,67 @@ static void lmm_fault_handler(int signal_number, siginfo_t *info, void *context)
     depth = backtrace(stack, 32);
     fprintf(stderr, "[!] signal %d\n", signal_number);
     backtrace_symbols_fd(stack, depth, STDERR_FILENO);
+    lmm_vduse_release();
     _exit(128 + signal_number);
+}
+
+/* Remove a device left over from an earlier run.
+ *
+ * Teardown cannot be the only defence: a run that is killed outright, oopses,
+ * or is stopped by a signal we do not handle never reaches it, and the device
+ * outlives the process. Names are derived from the pid, so a stale one can even
+ * collide with the next run's and make creation fail. Sweeping at startup makes
+ * accumulation impossible however the previous run ended. */
+static void sweep_stale_devices(const char *own_name)
+{
+    DIR *directory = opendir("/sys/bus/vdpa/devices");
+    struct dirent *entry;
+    int control = -1;
+    int removed = 0;
+
+    if (!directory) return;
+    while ((entry = readdir(directory)) != NULL) {
+        char command[192];
+
+        if (entry->d_name[0] != 'l' || entry->d_name[1] != 'm' || entry->d_name[2] != 'm')
+            continue;
+        /* Never take away the device a concurrent run is using. */
+        if (own_name && !strcmp(entry->d_name, own_name)) continue;
+        /* Both halves are needed, in this order, and neither alone is enough:
+         * the bus entry is removed by the netlink message, while the vduse
+         * instance and the /dev/vduse node that goes with it only disappear
+         * when the instance is destroyed. Releasing a live device does the
+         * same two things for the same reason. */
+        snprintf(command, sizeof command, "timeout 5 vdpa dev del %s >/dev/null 2>&1", entry->d_name);
+        /* The result does not matter: a name with no bus entry simply fails,
+         * and the destroy below still has to run. */
+        if (system(command)) { }
+        if (control < 0) control = open("/dev/vduse/control", O_RDWR | O_CLOEXEC);
+        if (control >= 0) ioctl(control, VDUSE_DESTROY_DEV, entry->d_name);
+        removed++;
+    }
+    if (control >= 0) close(control);
+    closedir(directory);
+
+    /* A node whose instance is already gone is invisible to the bus scan
+     * above, so clear those separately. */
+    directory = opendir("/dev/vduse");
+    if (!directory) return;
+    while ((entry = readdir(directory)) != NULL) {
+        char path[128];
+
+        if (entry->d_name[0] != 'l' || entry->d_name[1] != 'm' || entry->d_name[2] != 'm')
+            continue;
+        if (own_name && !strcmp(entry->d_name, own_name)) continue;
+        snprintf(path, sizeof path, "/dev/vduse/%s", entry->d_name);
+        if (control < 0) control = open("/dev/vduse/control", O_RDWR | O_CLOEXEC);
+        if (control >= 0) ioctl(control, VDUSE_DESTROY_DEV, entry->d_name);
+        unlink(path);
+        removed++;
+    }
+    if (control >= 0) close(control);
+    closedir(directory);
+    if (removed) say("removed %d stale vduse device%s", removed, removed == 1 ? "" : "s");
 }
 
 /* Release the device on termination too, otherwise a killed run leaves one
@@ -387,7 +449,10 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.msg.type = VHOST_IOTLB_INVALIDATE;
     message.msg.iova = iova;
     message.msg.size = LMM_VDUSE_PAGE;
-    if (write(st->vhost_fd, &message, sizeof message) < 0) return -errno;
+    if (write(st->vhost_fd, &message, sizeof message) < 0) {
+        say("map_frame: invalidate failed: %s", strerror(errno));
+        return -errno;
+    }
 
     /* The domain fault resolves the page as
      *     pfn_to_page((map->addr + iova - map->start) >> PAGE_SHIFT)
@@ -403,7 +468,11 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.msg.uaddr = (uint64_t)(uintptr_t)st->window + physical;    {
         ssize_t written = write(st->vhost_fd, &message, sizeof message);
 
-        if (written < 0) return -errno;
+        if (written < 0) {
+            say("map_frame: update failed: %s (iova=0x%llx uaddr=0x%llx)", strerror(errno),
+                (unsigned long long)message.msg.iova, (unsigned long long)message.msg.uaddr);
+            return -errno;
+        }
     }
 
     /* Closing the batch is what hands the entry to the device. */
@@ -411,6 +480,7 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.type = VHOST_IOTLB_MSG_V2;
     message.msg.type = VHOST_IOTLB_BATCH_END;
     if (write(st->vhost_fd, &message, sizeof message) < 0) {
+        say("map_frame: batch_end failed: %s", strerror(errno));
         return -errno;
     }
 
@@ -432,12 +502,18 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
     /* /dev/mem reaches the same frame through the direct map and needs no
      * virtual area, so once it is unlocked the vulnerable mapping is not
      * involved in reads at all. */
-    if (st->devmem) return lmm_devmem_read(st->devmem, physical, destination, size);
+    if (st->devmem) {
+        int r = lmm_devmem_read(st->devmem, physical, destination, size);
+        if (r < 0) say("read_physical: devmem read failed rc=%d", r);
+        return r;
+    }
 
     {
         int mapped = map_frame(st, physical, &iova);
 
         if (mapped < 0) {
+            say("read_physical: map_frame failed rc=%d (physical=0x%llx)", mapped,
+                (unsigned long long)physical);
             return -EIO;
         }
     }
@@ -466,6 +542,8 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
         base = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
                     MAP_SHARED, st->domain_fd, (off_t)frame);
         if (base == MAP_FAILED) {
+            say("mapped_read: mmap failed %s (domain_fd=%d frame=0x%llx)", strerror(errno),
+                st->domain_fd, (unsigned long long)frame);
             return -errno;
         }
         mapping = (char *)base + (iova - frame) + offset;
@@ -479,6 +557,7 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
     lmm_bus_armed = 0;
 
     munmap(base, LMM_VDUSE_PAGE);
+    if (failed) say("mapped_read: SIGBUS touching iova 0x%llx", (unsigned long long)iova);
     return failed ? -EIO : 0;
 }
 
@@ -591,8 +670,7 @@ static int translate_boot(struct vduse_state *st)
                 !memcmp(text, "Linux version ", 14))
                 ok("kernel image verified at 0x%llx", (unsigned long long)physical);
             else
-                say("kernel image did not verify at 0x%llx",
-                    (unsigned long long)physical);
+                say("kernel image did not verify at 0x%llx", (unsigned long long)physical);
         }
     }
 
@@ -953,6 +1031,14 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     if (st->ctl_fd < 0) { free(st); return -errno; }
     ioctl(st->ctl_fd, VDUSE_SET_API_VERSION, &api_version);
 
+    /* Handlers go up before anything is created, so a run that dies at any
+     * later point still tears its device down. */
+    signal(SIGTERM, lmm_vduse_terminate);
+    signal(SIGINT, lmm_vduse_terminate);
+
+    /* Clear out whatever earlier runs left behind before claiming a name. */
+    sweep_stale_devices(st->name);
+
     memset(&config, 0, sizeof config);
     snprintf(config.name, VDUSE_NAME_MAX, "%s", st->name);
     config.vendor_id = 0x1af4;
@@ -1270,7 +1356,13 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         static const char *const sections[] = {" Kernel data", " Kernel bss"};
         uint64_t end = highest_ram_end();
 
-        if (!end) return -ENOENT;
+        /* Every exit from here on out has to release: the device already
+         * exists, and a path that returns without tearing it down leaves it
+         * on the bus for the lifetime of the machine. */
+        if (!end) {
+            lmm_vduse_release();
+            return -ENOENT;
+        }
         /* Look in the kernel's own writable sections first. They are small,
          * they are mapped for as long as the kernel runs, and they are
          * writable and non-executable by construction, so a page there is
@@ -1312,7 +1404,10 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
                 break;
             }
         }
-        if (!st->scratch) return -ENOENT;
+        if (!st->scratch) {
+            lmm_vduse_release();
+            return -ENOENT;
+        }
     }
 
     /* Unlocking /dev/mem is an improvement rather than a requirement: when the
