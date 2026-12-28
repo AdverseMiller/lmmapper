@@ -1,6 +1,14 @@
 CC ?= cc
 CFLAGS ?= -O2 -g -std=c11 -Wall -Wextra -Wpedantic -Werror
-LIBBPF ?= /usr/src/linux-zen-current/tools/bpf/bpftool/libbpf
+# libbpf ships inside the kernel tree, and which tree holds it changes whenever
+# a kernel is swapped in. Searching beats naming one path, which silently stops
+# resolving and leaves a stale binary that looks current.
+LIBBPF_CANDIDATES := $(wildcard /usr/src/linux*/tools/bpf/bpftool/bootstrap/libbpf) \
+                     $(wildcard /usr/src/linux*/tools/bpf/bpftool/libbpf)
+LIBBPF ?= $(firstword $(foreach d,$(LIBBPF_CANDIDATES),$(if $(wildcard $(d)/libbpf.a),$(d),)))
+ifeq ($(LIBBPF),)
+$(error libbpf not found; looked for libbpf.a under /usr/src/linux*/tools/bpf/bpftool. Set LIBBPF=/path/to/libbpf.)
+endif
 CPPFLAGS += -Iinclude -I$(LIBBPF)/include -MMD -MP
 LDFLAGS += -L$(LIBBPF) -lbpf -lelf -lz -lpthread
 KDIR ?= /lib/modules/$(shell uname -r)/build

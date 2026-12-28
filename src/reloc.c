@@ -360,8 +360,13 @@ const char *lmm_reloc_missing_symbol(const struct lmm_elf *image,
             }
             {
                 uint64_t value = 0;
+                int resolved = resolve(resolver_context, name, &value);
 
-                if (resolve(resolver_context, name, &value)) missing = name;
+                /* -EACCES means the kernel lists the symbol but at address
+                 * zero, which happens for __fentry__ when function tracing is
+                 * compiled out. That is still a symbol this kernel provides, so
+                 * it must not be mistaken for one built against somewhere else. */
+                if (resolved && resolved != -EACCES) missing = name;
             }
         }
         if (missing) break;

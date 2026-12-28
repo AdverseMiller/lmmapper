@@ -2,7 +2,23 @@
 
 lmmapper is a simple tool that manually maps unsigned Linux kernel modules in memory
 
-Tested on **Linux 7.3.4** under **Alpine 3.25 (musl)** and **Debian**, with `sig_enforce=Y` :heavy_check_mark:
+The only required argument is the module. Everything else is optional and defaults to mapping the module's `init_module` with two zero arguments.
+
+```sh
+./lmmapper module/hello.ko
+```
+
+Tested on **Linux 7.3.4** with `sig_enforce=Y` and integrity lockdown :heavy_check_mark:
+
+| Kernel | Release | Modules |
+| --- | --- | --- |
+| Debian 13 | `7.3.4+deb13-amd64` | 4,225 |
+| Debian 13 RT | `7.3.4+deb13-rt-amd64` | 4,198 |
+| Fedora 45 | `7.3.4-300.fc45.x86_64` | 4,886 |
+| openSUSE Tumbleweed | `7.3.4-1-default` | 5,450 |
+| Bazzite | `7.3.4-ogc8.1.fc45.x86_64` | 5,101 |
+
+Also verified on Alpine 3.25 (musl). No offset or signature is baked in for any of them: symbols and layout are discovered at runtime, so an unlisted 7.3.x kernel with the same vulnerability behaves the same.
 
 **Note:** the mapped module is not registered with the kernel's module loader, so `lsmod` will not list it and nothing will find it again by name
 
@@ -10,7 +26,9 @@ Tested on **Linux 7.3.4** under **Alpine 3.25 (musl)** and **Debian**, with `sig
 
 ## Parameters:
 
-	<module.ko> <entry> <arg1> <arg2>   the object to map, its entry point, and the two arguments passed to it
+	<module.ko>                         the object to map; the only required argument
+	[entry]                              entry point to call, default init_module
+	[arg1] [arg2]                       arguments passed to it, default 0 and 0
 	--read=kcore|primitive              where reads come from (by default /proc/kcore)
 	--write=vduse|vuln                  which vulnerable interface performs the writes
 	--object=PATH                       object the vulnerable interface opens
@@ -18,7 +36,29 @@ Tested on **Linux 7.3.4** under **Alpine 3.25 (musl)** and **Debian**, with `sig
 	--release                           free the mapped image after the entry returns
 	--loader                            hand the object to the kernel's own loader instead
 
-Options may appear in any position.
+Options may appear in any position. A module built against a different kernel is rejected before anything in the kernel is touched, naming the symbol it needs.
+
+## Before the first run
+
+lmmapper needs a kernel with a vulnerability that yields kernel read and write, plus the VDUSE and vdpa stack to build the primitive on. Load the stack once per boot:
+
+```sh
+sudo modprobe vduse
+sudo modprobe vhost_vdpa
+sudo modprobe virtio_vdpa
+```
+
+`/dev/vduse/control` should exist and `/sys/bus/vdpa/drivers/virtio_vdpa` should be present. lmmapper names whichever one is missing when it is not, so the message tells you which `modprobe` is outstanding. Then run as root:
+
+```sh
+sudo ./lmmapper module/hello.ko
+```
+
+To map the example module's own entry point rather than `init_module`, pass it explicitly:
+
+```sh
+sudo ./lmmapper module/hello.ko hello_entry 0 0 --release
+```
 
 ## Features:
 
@@ -58,15 +98,19 @@ make
 make -C module LLVM=1
 ```
 
+The build looks for libbpf under `/usr/src/linux*/tools/bpf/bpftool`, since which kernel tree holds it changes when a kernel is swapped in. If it is not found the build says so; point `LIBBPF` at the directory containing `libbpf.a` if yours lives elsewhere.
+
 ```sh
-./lmmapper module/hello.ko init_module 0 0
-./lmmapper module/hello.ko init_module 0 0 --release
+./lmmapper module/hello.ko
+./lmmapper module/hello.ko --release
+./lmmapper module/hello.ko hello_entry 0 0 --release
 ```
 
 ## Requirements:
 
 - A kernel with a vulnerability that yields kernel virtual-memory read and write. lmmapper does not reproduce a particular CVE; it consumes whatever primitive a backend provides, so a different exploit can be used by implementing the same three callbacks.
-- The VDUSE and vdpa stack must be present (`/dev/vduse/control`) and a vdpa device must be bindable, because that is where the physical-memory primitive comes from.
+- The VDUSE and vdpa stack must be loaded (`modprobe vduse vhost_vdpa virtio_vdpa`, see *Before the first run*) and a vdpa device must be bindable, because that is where the physical-memory primitive comes from.
+- The module must be built against the running kernel. A mismatch is fatal and is reported as the symbol that is missing; rebuild the module rather than working around it.
 - Return from the module entry as fast as you can, and do not create an infinite loop in it. A manually mapped module is not managed by the loader, so nothing will call it again or clean up after it.
 - Use `--release` only if the entry retained no callbacks or other references. A cleanup routine must run before freeing any image that registered kernel objects, or the objects outlive the memory they point into.
 
@@ -91,6 +135,14 @@ Signature enforcement is working as intended. `--loader` hands the object to the
 ### The mapper leaves the kernel altered between runs
 
 It should not. The lockdown level and the resource flags are restored on close, and the restore travels the same primitive that made them — which is why the read source has to outlive the backend. If a run is interrupted hard enough that the restore never happens, reboot before trying again.
+
+### `Error: module.ko requires SYMBOL, which <release> does not provide.`
+
+The module was built against a different kernel. `SYMBOL` is one the module's relocations reference and the running kernel does not have — `mutex_init_generic` is the common case, absent from a PREEMPT_RT build. Rebuild the module for the running kernel. This is checked before anything in the kernel is touched, so nothing is left half-done.
+
+### `no read/write source available: No such file or directory`
+
+The VDUSE and vdpa stack is not loaded. Run the three `modprobe`s under *Before the first run*. lmmapper prints the path it could not find, which identifies the outstanding one.
 
 ## Creators and contributors
 
