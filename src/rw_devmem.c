@@ -26,7 +26,14 @@
  * region_intersects(), and is_type_match() asks nothing more than whether the
  * resource's flags contain IORESOURCE_SYSTEM_RAM. struct resource keeps those
  * flags in ordinary writable data, so clearing the bit makes RAM look like
- * device memory and /dev/mem will serve it. */
+ * device memory and /dev/mem will serve it.
+ *
+ * IORESOURCE_BUSY has to go with them. A kernel built with
+ * CONFIG_IO_STRICT_DEVMEM refuses /dev/mem for any busy resource outright,
+ * without consulting the system-RAM bits at all, so on such a kernel clearing
+ * SYSTEM_RAM alone leaves every address in RAM still refusing. Both bits are
+ * saved and both are restored, so a kernel that has neither simply has one
+ * bit restored to the value it already had. */
 #define LMM_RESOURCE_START 0
 #define LMM_RESOURCE_END 8
 #define LMM_RESOURCE_FLAGS 24
@@ -42,7 +49,9 @@
 
 #define IORESOURCE_MEM 0x00000200
 #define IORESOURCE_SYSRAM 0x01000000
+#define IORESOURCE_BUSY 0x80000000
 #define IORESOURCE_SYSTEM_RAM (IORESOURCE_MEM | IORESOURCE_SYSRAM)
+#define IORESOURCE_UNBLOCK (IORESOURCE_SYSTEM_RAM | IORESOURCE_BUSY)
 
 /* One resource whose flags were altered, with what they were beforehand.
  * The value is kept as a word rather than a uint32_t so that the structure
@@ -173,7 +182,7 @@ static int unlock_ram(struct lmm_rw *bootstrap, struct lmm_devmem *device) {
             device->resources[device->resource_count].flags = flags;
             device->resource_count++;
             if (write_word(bootstrap, node + LMM_RESOURCE_FLAGS,
-                           (uint32_t)(flags & ~((uint64_t)IORESOURCE_SYSTEM_RAM))))
+                           (uint32_t)(flags & ~((uint64_t)IORESOURCE_UNBLOCK))))
                 return -EIO;
         }
         if (read_pointer(bootstrap, node + LMM_RESOURCE_SIBLING, &sibling)) return -EIO;
