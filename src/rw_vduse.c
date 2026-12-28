@@ -1013,7 +1013,7 @@ static int require(const char *path)
     return -ENOENT;
 }
 
-int lmm_rw_open_vduse(struct lmm_rw *rw)
+int lmm_rw_open_vduse(struct lmm_rw *rw, enum lmm_transfer transfer)
 {
     struct vduse_state *st;
     struct vduse_dev_config config;
@@ -1336,7 +1336,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
      * faults a frame; doing it after the unlock keeps those faults off the
      * domain entirely. The interface only needs somewhere to read and write,
      * so a placeholder stands in until the real scratch is known. */
-    {
+    if (transfer == LMM_TRANSFER_DEVMEM) {
         struct lmm_rw bootstrap = {0};
 
         if (!lmm_rw_bind(&bootstrap, &vduse_ops, st, st->page_offset, 64,
@@ -1345,8 +1345,16 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
              * ones the patches themselves make. Only the writes need the
              * primitive. */
             if (st->reader) lmm_rw_set_reader(&bootstrap, st->reader, st->reader_state);
-            lmm_devmem_unlock(&bootstrap, &st->devmem);
+            if (lmm_devmem_unlock(&bootstrap, &st->devmem)) {
+                /* The unlock is an optimisation, not a requirement: without it
+                 * the transfers keep using the vulnerable mapping, which is
+                 * slower and can warn, but reaches the same memory. */
+                lmm_progress("/dev/mem was not unlocked; transfers stay on the vulnerable mapping");
+                st->devmem = NULL;
+            }
         }
+    } else {
+        lmm_progress("/dev/mem unlock skipped; transfers stay on the vulnerable mapping");
     }
 
     /* Borrow one page of the direct map as the scratch region. Which page is

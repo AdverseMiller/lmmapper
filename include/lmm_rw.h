@@ -17,6 +17,21 @@ enum lmm_write_backend {
     LMM_BACKEND_VDUSE = 0,
 };
 
+/* Which interface carries reads and writes once the primitive is up.
+ *
+ * The primitive can unlock /dev/mem - clearing the lockdown level and the
+ * resource flags that make the kernel refuse it - after which /dev/mem does
+ * the transferring. That is the default: it avoids faulting the domain file
+ * on every access, which is both slower and the source of the get_page()
+ * warning when a named frame belongs to the slab allocator.
+ *
+ * LMM_TRANSFER_VDUSE skips the unlock and uses the vulnerable mapping for
+ * everything, which is what a kernel where the unlock does not apply needs. */
+enum lmm_transfer {
+    LMM_TRANSFER_DEVMEM = 0,/* unlock /dev/mem and transfer through it */
+    LMM_TRANSFER_VDUSE,     /* transfer through the vulnerable mapping */
+};
+
 struct lmm_rw_ops {
     int (*read)(void *state, uint64_t address, void *destination, size_t size);
     int (*write)(void *state, uint64_t address, const void *source, size_t size);
@@ -56,7 +71,8 @@ int lmm_rw_kcore_covers(const struct lmm_rw_ops *ops, void *state,
 
 /* Opens a write backend and installs the requested read source. */
 int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
-                        enum lmm_write_backend backend, const char *object);
+                        enum lmm_write_backend backend,
+                        enum lmm_transfer transfer, const char *object);
 
 int lmm_rw_open_kcore(const struct lmm_rw_ops **ops, void **state);
 
@@ -72,7 +88,7 @@ int lmm_rw_open_kcore(const struct lmm_rw_ops **ops, void **state);
  * translates kernel virtual addresses to physical ones before using it.
  * object_path may be NULL. Returns -ENOENT when the vduse interfaces are
  * absent, so the caller can report "drivers not loaded?". */
-int lmm_rw_open_vduse(struct lmm_rw *rw);
+int lmm_rw_open_vduse(struct lmm_rw *rw, enum lmm_transfer transfer);
 
 /* Release everything lmm_rw_open_vduse acquired: close descriptors, destroy
  * the vduse and vdpa devices and remove the vhost-vdpa node, so the vduse

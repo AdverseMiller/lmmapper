@@ -38,10 +38,12 @@ static int install_reader(struct lmm_rw *rw, enum lmm_read_source source) {
 }
 
 int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
-                        enum lmm_write_backend backend, const char *object) {
+                        enum lmm_write_backend backend,
+                        enum lmm_transfer transfer, const char *object) {
     int result;
 
     if (!rw) return -EINVAL;
+    (void)object;/* the vuln backend took an object path; vduse needs none */
 
     /* The read source is installed first: a backend that can reach memory by
      * virtual address uses it for its own layout discovery and page-table
@@ -50,10 +52,9 @@ int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
     if (result) return result;
 
     (void)backend;
-    (void)object;
     switch (backend) {
     case LMM_BACKEND_VDUSE:
-        result = lmm_rw_open_vduse(rw);
+        result = lmm_rw_open_vduse(rw, transfer);
         break;
     default:
         return -EINVAL;
@@ -67,18 +68,18 @@ int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
 
 int lmm_live_open(struct lmm_live **out, struct lmm_map_backend *backend) {
     return lmm_live_open_options(out, backend, LMM_READ_KCORE,
-                                 LMM_BACKEND_VDUSE, NULL);
+                                 LMM_BACKEND_VDUSE, LMM_TRANSFER_DEVMEM, NULL);
 }
 
 int lmm_live_open_options(struct lmm_live **out, struct lmm_map_backend *backend,
                           enum lmm_read_source source,
                           enum lmm_write_backend write_backend,
-                          const char *object) {
+                          enum lmm_transfer transfer, const char *object) {
     struct lmm_rw rw = {0};
     int result;
 
     if (!out || !backend) return -EINVAL;
-    result = lmm_rw_backend_open(&rw, source, write_backend, object);
+    result = lmm_rw_backend_open(&rw, source, write_backend, transfer, object);
     if (result) return result;
     return lmm_live_open_with_rw(&rw, out, backend);
 }

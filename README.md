@@ -31,6 +31,7 @@ Also verified on Alpine 3.25 (musl). No offset or signature is baked in for any 
 	[arg1] [arg2]                       arguments passed to it, default 0 and 0
 	--read=kcore|vduse                  where reads come from (by default /proc/kcore)
 	--write=vduse                        which vulnerable interface performs the writes (the only one)
+	--transfer=devmem|vduse                what carries the transfers (by default /dev/mem)
 	--object=PATH                       object the vulnerable interface opens
 	--exit=SYMBOL                       call this after the entry returns, to release what it registered
 	--release                           free the mapped image after the entry returns
@@ -122,6 +123,10 @@ This is expected. The kernel module loader is not involved, so the object is nev
 ### `Key was rejected by service`
 
 Signature enforcement is working as intended. `--loader` hands the object to the kernel's own path and is refused on an unsigned object; a manual map succeeds because nothing in that path looks at the object again. This is the control case, not a failure.
+
+### The unlock does not apply, or you would rather not touch /dev/mem
+
+`--transfer=vduse` skips the unlock entirely and carries every transfer through the vulnerable mapping. It reaches the same memory and produces the same result; it is slower per access, because each one faults the domain file, and that fault calls `get_page()` on the frame named. When the slab allocator owns that frame the kernel warns at `mm.h:2128` and skips taking the reference. The default avoids this by moving the transfers to `/dev/mem` before any of them happen.
 
 ### `/dev/mem` opens but every write returns EPERM
 

@@ -75,6 +75,7 @@ int lmm_live_command(int argc, char **argv) {
     uint64_t second;
     uint64_t address = 0;
     int64_t answer = 0;
+    enum lmm_transfer transfer = LMM_TRANSFER_DEVMEM;
     const char *module = NULL;
     const char *entry = NULL;
     const char *argument1 = NULL;
@@ -102,6 +103,12 @@ int lmm_live_command(int argc, char **argv) {
         if (!strncmp(argv[i], "--write=", 8)) {
             if (strcmp(argv[i] + 8, "vduse")) return 2;
             write_backend = LMM_BACKEND_VDUSE;
+            continue;
+        }
+        if (!strncmp(argv[i], "--transfer=", 11)) {
+            if (!strcmp(argv[i] + 11, "devmem")) transfer = LMM_TRANSFER_DEVMEM;
+            else if (!strcmp(argv[i] + 11, "vduse")) transfer = LMM_TRANSFER_VDUSE;
+            else return 2;
             continue;
         }
         if (!strcmp(argv[i], "--release")) {
@@ -174,7 +181,8 @@ int lmm_live_command(int argc, char **argv) {
             return 3;
         }
     }
-    result = lmm_live_open_options(&live, &backend, source, write_backend, object);
+    result = lmm_live_open_options(&live, &backend, source, write_backend,
+                                   transfer, object);
     if (result) {
         fprintf(stderr, "Error: no read/write source available: %s\n", strerror(-result));
         if (result == -ENOENT)
