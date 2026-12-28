@@ -4,7 +4,7 @@
  * The write path always belongs to the vulnerability: it is the only way to
  * change kernel memory while integrity lockdown is in force. Reads have a
  * choice. /proc/kcore is open under that lockdown and needs no device of its
- * own, so it is the default; --read=primitive keeps reads on the same code
+ * own, so it is the default; --read=vduse keeps reads on the same code
  * that performs the writes, which is what you want when checking that the
  * primitive itself works.
  *
@@ -25,11 +25,11 @@ static int install_reader(struct lmm_rw *rw, enum lmm_read_source source) {
     void *state;
     int result;
 
-    if (source == LMM_READ_PRIMITIVE) return 0;
+    if (source == LMM_READ_VDUSE) return 0;
 
     result = lmm_rw_open_kcore(&ops, &state);
     if (result) {
-        /* An explicit request for the primitive tolerates kcore being
+        /* An explicit request for vduse tolerates kcore being
          * absent; asking for kcore does not. */
         if (source == LMM_READ_KCORE) return result;
         return 0;
@@ -49,10 +49,9 @@ int lmm_rw_backend_open(struct lmm_rw *rw, enum lmm_read_source source,
     result = install_reader(rw, source);
     if (result) return result;
 
+    (void)backend;
+    (void)object;
     switch (backend) {
-    case LMM_BACKEND_VULN:
-        result = lmm_rw_open_vuln(rw, object);
-        break;
     case LMM_BACKEND_VDUSE:
         result = lmm_rw_open_vduse(rw);
         break;

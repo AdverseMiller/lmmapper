@@ -7,14 +7,14 @@
 /* The mapper owns execution and allocation. An RW source supplies only kernel virtual-memory transfers and a writable scratch region it is safe to borrow temporarily. */
 /* Where reads come from. Writes always stay on the vulnerability. */
 enum lmm_read_source {
-    LMM_READ_KCORE = 0,/* /proc/kcore where it can be trusted, primitive otherwise */
-    LMM_READ_PRIMITIVE,/* the vulnerability for reads as well */
+    LMM_READ_KCORE = 0,/* /proc/kcore where it can be trusted, vduse otherwise */
+    LMM_READ_VDUSE,    /* the vulnerable mapping for reads as well */
 };
 
-/* Which vulnerable interface performs the writes. */
+/* Which vulnerable interface performs the writes. vduse is the only one;
+ * the enum remains so a second one can be added without touching callers. */
 enum lmm_write_backend {
     LMM_BACKEND_VDUSE = 0,
-    LMM_BACKEND_VULN,
 };
 
 struct lmm_rw_ops {
@@ -66,7 +66,6 @@ int lmm_rw_open_kcore(const struct lmm_rw_ops **ops, void **state);
  * bug for the kernel read/write primitive. object_path may be NULL to use the
  * default build product. Reads reach any kernel address; writes reach a
  * 512 MiB window anchored at the program's map and return -ERANGE outside it. */
-int lmm_rw_open_vuln(struct lmm_rw *rw, const char *object_path);
 
 /* Adapter backed by CVE-2026-99683 (vduse VA/PA confusion). It faults the
  * vduse domain file to map one chosen *physical* page read/write, then

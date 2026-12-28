@@ -95,14 +95,13 @@ int lmm_live_command(int argc, char **argv) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) return 2;
         if (!strncmp(argv[i], "--read=", 7)) {
             if (!strcmp(argv[i] + 7, "kcore")) source = LMM_READ_KCORE;
-            else if (!strcmp(argv[i] + 7, "primitive")) source = LMM_READ_PRIMITIVE;
+            else if (!strcmp(argv[i] + 7, "vduse")) source = LMM_READ_VDUSE;
             else return 2;
             continue;
         }
         if (!strncmp(argv[i], "--write=", 8)) {
-            if (!strcmp(argv[i] + 8, "vduse")) write_backend = LMM_BACKEND_VDUSE;
-            else if (!strcmp(argv[i] + 8, "vuln")) write_backend = LMM_BACKEND_VULN;
-            else return 2;
+            if (strcmp(argv[i] + 8, "vduse")) return 2;
+            write_backend = LMM_BACKEND_VDUSE;
             continue;
         }
         if (!strcmp(argv[i], "--release")) {

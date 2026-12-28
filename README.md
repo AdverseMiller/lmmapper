@@ -29,8 +29,8 @@ Also verified on Alpine 3.25 (musl). No offset or signature is baked in for any 
 	<module.ko>                         the object to map; the only required argument
 	[entry]                              entry point to call, default init_module
 	[arg1] [arg2]                       arguments passed to it, default 0 and 0
-	--read=kcore|primitive              where reads come from (by default /proc/kcore)
-	--write=vduse|vuln                  which vulnerable interface performs the writes
+	--read=kcore|vduse                  where reads come from (by default /proc/kcore)
+	--write=vduse                        which vulnerable interface performs the writes (the only one)
 	--object=PATH                       object the vulnerable interface opens
 	--exit=SYMBOL                       call this after the entry returns, to release what it registered
 	--release                           free the mapped image after the entry returns
@@ -80,7 +80,6 @@ sudo ./lmmapper module/hello.ko hello_entry 0 0 --release
 - `src/rw_kcore.c` — reads through `/proc/kcore`.
 - `src/rw_vduse.c` — the vulnerability backend: brings up physical memory access through a VDUSE domain.
 - `src/rw_devmem.c` — `/dev/mem` as the transfer path, unlocked by two data words rather than by patching any code.
-- `src/rw_vuln.c` — an alternative vulnerability backend.
 - `src/rw_backend.c` — selects a write backend and a read source.
 - `src/live_*.c` — the runtime side: symbol and layout discovery, the call bridge, and the operations the mapper invokes on a live kernel.
 - `module/` — small test modules.
@@ -108,7 +107,7 @@ The build looks for libbpf under `/usr/src/linux*/tools/bpf/bpftool`, since whic
 
 ## Requirements:
 
-- A kernel with a vulnerability that yields kernel virtual-memory read and write. lmmapper does not reproduce a particular CVE; it consumes whatever primitive a backend provides, so a different exploit can be used by implementing the same three callbacks.
+- A kernel with a vulnerability that yields kernel virtual-memory read and write. lmmapper does not reproduce a particular CVE; it consumes whatever primitive a backend provides, so a different exploit can be used by implementing the same three callbacks. VDUSE is the only backend shipped.
 - The VDUSE and vdpa stack must be loaded (`modprobe vduse vhost_vdpa virtio_vdpa`, see *Before the first run*) and a vdpa device must be bindable, because that is where the physical-memory primitive comes from.
 - The module must be built against the running kernel. A mismatch is fatal and is reported as the symbol that is missing; rebuild the module rather than working around it.
 - Return from the module entry as fast as you can, and do not create an infinite loop in it. A manually mapped module is not managed by the loader, so nothing will call it again or clean up after it.
@@ -144,9 +143,3 @@ The module was built against a different kernel. `SYMBOL` is one the module's re
 
 The VDUSE and vdpa stack is not loaded. Run the three `modprobe`s under *Before the first run*. lmmapper prints the path it could not find, which identifies the outstanding one.
 
-## Creators and contributors
-
-Modelled on [kdmapper](https://github.com/TheCruZ/kdmapper) by
-[TheCruZ](https://github.com/TheCruZ), whose interface this follows.
-
-Have Fun!!

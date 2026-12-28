@@ -23,6 +23,7 @@
 #include "lmm_rw.h"
 #include "rw_devmem.h"
 #include "lmm_symbols.h"
+#include "lmm_log.h"
 #include "live_internal.h"
 
 #include <cpuid.h>
@@ -111,28 +112,6 @@ struct vduse_state {
 };
 
 static struct vduse_state *g_vduse;
-
-static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void say(const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    fputs("[*] ", stderr);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    va_end(ap);
-}
-
-static void ok(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void ok(const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    fputs("[+] ", stderr);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    va_end(ap);
-}
 
 /* ---- control-message responder ------------------------------------------ */
 
@@ -257,7 +236,7 @@ static void sweep_stale_devices(const char *own_name)
     }
     if (control >= 0) close(control);
     closedir(directory);
-    if (removed) say("removed %d stale vduse device%s", removed, removed == 1 ? "" : "s");
+    if (removed) lmm_progress("removed %d stale vduse device%s", removed, removed == 1 ? "" : "s");
 }
 
 /* Release the device on termination too, otherwise a killed run leaves one
@@ -348,14 +327,23 @@ static int read_kernel_pte(struct vduse_state *st, uint64_t address, uint64_t *e
 static int read_kernel(struct vduse_state *st, uint64_t address,
                        void *destination, size_t size)
 {
-    if (st->reader) {
-        if (lmm_rw_kcore_covers(st->reader, st->reader_state, address)) {
-            return st->reader->read(st->reader_state, address, destination, size);
-        }
-        if (st->page_offset && address >= st->page_offset)
-            return read_physical(st, address - st->page_offset, destination,
-                                 size);
-    }
+    if (st->reader && lmm_rw_kcore_covers(st->reader, st->reader_state, address))
+        return st->reader->read(st->reader_state, address, destination, size);
+
+    /* Two address spaces can reach the same byte. A direct-map alias is
+     * converted by removing the direct map base, a kernel image address by
+     * removing the image delta, and the two are not interchangeable: getting
+     * them the wrong way round names a frame the device cannot map, which the
+     * kernel reports as EFAULT out of find_vma.
+     *
+     * Which one applied used to depend on whether kcore was installed, so
+     * under --read=vduse every address took the image branch and any walk that
+     * reached a page table through its direct-map alias failed. It looked
+     * sound because the first table is named by a symbol rather than an alias,
+     * and the walk then stayed on frames that were already mapped. */
+    if (st->page_offset && address >= st->page_offset &&
+        (!st->vmemmap_base || address < st->vmemmap_base))
+        return read_physical(st, address - st->page_offset, destination, size);
     return read_physical(st, address - st->delta, destination, size);
 }
 
@@ -450,7 +438,7 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.msg.iova = iova;
     message.msg.size = LMM_VDUSE_PAGE;
     if (write(st->vhost_fd, &message, sizeof message) < 0) {
-        say("map_frame: invalidate failed: %s", strerror(errno));
+        lmm_progress("map_frame: invalidate failed: %s", strerror(errno));
         return -errno;
     }
 
@@ -469,7 +457,7 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
         ssize_t written = write(st->vhost_fd, &message, sizeof message);
 
         if (written < 0) {
-            say("map_frame: update failed: %s (iova=0x%llx uaddr=0x%llx)", strerror(errno),
+            lmm_progress("map_frame: update failed: %s (iova=0x%llx uaddr=0x%llx)", strerror(errno),
                 (unsigned long long)message.msg.iova, (unsigned long long)message.msg.uaddr);
             return -errno;
         }
@@ -480,7 +468,7 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
     message.type = VHOST_IOTLB_MSG_V2;
     message.msg.type = VHOST_IOTLB_BATCH_END;
     if (write(st->vhost_fd, &message, sizeof message) < 0) {
-        say("map_frame: batch_end failed: %s", strerror(errno));
+        lmm_progress("map_frame: batch_end failed: %s", strerror(errno));
         return -errno;
     }
 
@@ -493,6 +481,26 @@ static int map_frame(struct vduse_state *st, uint64_t physical,
 /* Install the entry for one physical frame and read from it. The domain file
  * is indexed by the entry's iova, so the position within the frame is added
  * separately. */
+/* Read a kernel variable by address, preferring kcore.
+ *
+ * The three values read here are needed before the image translation exists,
+ * so historically each was converted to a physical frame by hand and read
+ * through the primitive. kcore performs the same translation from its own
+ * program headers, and using it has two effects: the read is a pread rather
+ * than an iotlb install plus a mapping, and - more importantly - no page is
+ * faulted through the domain file yet. A fault there calls get_page() on
+ * whatever frame the address names, and a frame the slab allocator owns makes
+ * the kernel warn. Deriving the frame is kept as the fallback, because
+ * --read=primitive leaves st->reader unset and must keep working. */
+static int read_variable(struct vduse_state *st, uint64_t address, uint64_t frame,
+                         void *destination, size_t size) {
+    if (st->reader && lmm_rw_kcore_covers(st->reader, st->reader_state, address)) {
+        lmm_progress("reading 0x%llx through kcore", (unsigned long long)address);
+        return st->reader->read(st->reader_state, address, destination, size);
+    }
+    return read_physical(st, frame, destination, size);
+}
+
 static int read_physical(struct vduse_state *st, uint64_t physical,
                          void *destination, size_t size)
 {
@@ -504,7 +512,7 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
      * involved in reads at all. */
     if (st->devmem) {
         int r = lmm_devmem_read(st->devmem, physical, destination, size);
-        if (r < 0) say("read_physical: devmem read failed rc=%d", r);
+        if (r < 0) lmm_progress("read_physical: devmem read failed rc=%d", r);
         return r;
     }
 
@@ -512,7 +520,7 @@ static int read_physical(struct vduse_state *st, uint64_t physical,
         int mapped = map_frame(st, physical, &iova);
 
         if (mapped < 0) {
-            say("read_physical: map_frame failed rc=%d (physical=0x%llx)", mapped,
+            lmm_progress("read_physical: map_frame failed rc=%d (physical=0x%llx)", mapped,
                 (unsigned long long)physical);
             return -EIO;
         }
@@ -542,7 +550,7 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
         base = mmap(NULL, LMM_VDUSE_PAGE, PROT_READ | PROT_WRITE,
                     MAP_SHARED, st->domain_fd, (off_t)frame);
         if (base == MAP_FAILED) {
-            say("mapped_read: mmap failed %s (domain_fd=%d frame=0x%llx)", strerror(errno),
+            lmm_progress("mapped_read: mmap failed %s (domain_fd=%d frame=0x%llx)", strerror(errno),
                 st->domain_fd, (unsigned long long)frame);
             return -errno;
         }
@@ -557,7 +565,7 @@ static int mapped_read(struct vduse_state *st, uint64_t iova,
     lmm_bus_armed = 0;
 
     munmap(base, LMM_VDUSE_PAGE);
-    if (failed) say("mapped_read: SIGBUS touching iova 0x%llx", (unsigned long long)iova);
+    if (failed) lmm_progress("mapped_read: SIGBUS touching iova 0x%llx", (unsigned long long)iova);
     return failed ? -EIO : 0;
 }
 
@@ -588,19 +596,19 @@ static int translate_boot(struct vduse_state *st)
      * left to work with. */
     for (size_t i = 0; i < LMM_SYM_COUNT; i++) {
         if (wanted[i] && lmm_kallsyms_resolve(NULL, wanted[i], &found[i])) {
-            say("cannot resolve %s from kallsyms", wanted[i]);
+            lmm_progress("cannot resolve %s from kallsyms", wanted[i]);
             return -1;
         }
     }
     if (!found[0] || !found[1] || !found[2]) {
-        say("kallsyms is missing the symbols needed to start");
+        lmm_progress("kallsyms is missing the symbols needed to start");
         return -1;
     }
 
     text_va = found[0];
     pgd = found[1];
     page_offset = found[2];
-    if (!text_va || !pgd) { say("image is missing required symbols"); return -1; }
+    if (!text_va || !pgd) { lmm_progress("image is missing required symbols"); return -1; }
 
     /* Lockdown may hide this, but when it is readable it names the image. */
     {
@@ -622,10 +630,10 @@ static int translate_boot(struct vduse_state *st)
         if (iomem) fclose(iomem);
     }
     if (!physical) {
-        say("could not locate the kernel image in physical memory");
+        lmm_progress("could not locate the kernel image in physical memory");
         return -1;
     }
-    ok("kernel image at physical 0x%llx", (unsigned long long)physical);
+    lmm_note("kernel image at physical 0x%llx", (unsigned long long)physical);
 
     st->image_base = text_va;
     st->delta = text_va - physical;
@@ -648,11 +656,11 @@ static int translate_boot(struct vduse_state *st)
         uint64_t base = 0;
         uint64_t frame = physical + (page_offset - text_va);
 
-        int probe = read_physical(st, frame, &base, sizeof base);
+        int probe = read_variable(st, page_offset, frame, &base, sizeof base);
 
         if (probe < 0 || !base) base = page_offset;
         st->page_offset = base;
-        ok("direct map starts at 0x%llx", (unsigned long long)base);
+        lmm_note("direct map starts at 0x%llx", (unsigned long long)base);
     }
 
     /* Reading a string whose contents are known checks the whole chain: the
@@ -666,11 +674,11 @@ static int translate_boot(struct vduse_state *st)
             uint64_t frame = physical + (banner - text_va);
             unsigned char text[16] = {0};
 
-            if (read_physical(st, frame, text, sizeof text) == 0 &&
+            if (read_variable(st, banner, frame, text, sizeof text) == 0 &&
                 !memcmp(text, "Linux version ", 14))
-                ok("kernel image verified at 0x%llx", (unsigned long long)physical);
+                lmm_note("kernel image verified at 0x%llx", (unsigned long long)physical);
             else
-                say("kernel image did not verify at 0x%llx", (unsigned long long)physical);
+                lmm_progress("kernel image did not verify at 0x%llx", (unsigned long long)physical);
         }
     }
 
@@ -680,9 +688,11 @@ static int translate_boot(struct vduse_state *st)
         uint64_t vmemmap = 0;
         uint64_t frame = physical + (found[10] - text_va);
 
-        if (read_physical(st, frame, &vmemmap, sizeof vmemmap) == 0 &&
-            vmemmap)
+        if (read_variable(st, found[10], frame, &vmemmap, sizeof vmemmap) == 0 &&
+            vmemmap) {
             st->vmemmap_base = vmemmap;
+            lmm_note("vmemmap starts at 0x%llx", (unsigned long long)vmemmap);
+        }
     }
 
     /* Bound the image fast path by the extent the kernel actually owns.
@@ -711,13 +721,13 @@ static int translate_boot(struct vduse_state *st)
          * span is the image's size whatever the virtual addresses are. */
         if (low && high > low) {
             st->image_end = text_va + (high - low);
-            ok("image extent 0x%llx bytes", (unsigned long long)(high - low));
+            lmm_note("image extent 0x%llx bytes", (unsigned long long)(high - low));
         } else {
             st->image_end = text_va + (32ULL << 30);
-            say("using a conservative image extent");
+            lmm_progress("using a conservative image extent");
         }
     }
-    ok("kernel image va 0x%llx found at pa 0x%llx",
+    lmm_note("kernel image va 0x%llx found at pa 0x%llx",
        (unsigned long long)text_va, (unsigned long long)physical);
     return 0;
 }
@@ -985,13 +995,13 @@ void lmm_vduse_release(void)
         snprintf(command, sizeof command,
                  "timeout 5 vdpa dev del %s >/dev/null 2>&1", st->name);
         if (system(command) != 0)
-            say("could not delete vdpa device %s", st->name);
+            lmm_progress("could not delete vdpa device %s", st->name);
 
         if (ioctl(st->ctl_fd, VDUSE_DESTROY_DEV, st->name) < 0)
-            say("could not destroy vduse device %s", st->name);
+            lmm_progress("could not destroy vduse device %s", st->name);
         close(st->ctl_fd);
     }
-    ok("released vduse device %s", st->name);
+    lmm_note("released vduse device %s", st->name);
 }
 
 /* ---- setup -------------------------------------------------------------- */
@@ -999,7 +1009,7 @@ void lmm_vduse_release(void)
 static int require(const char *path)
 {
     if (access(path, F_OK) == 0) return 0;
-    say("%s is missing (drivers not loaded?)", path);
+    lmm_progress("%s is missing (drivers not loaded?)", path);
     return -ENOENT;
 }
 
@@ -1055,7 +1065,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     if (ioctl(st->ctl_fd, VDUSE_CREATE_DEV, &config)) {
         int saved = errno;
 
-        say("VDUSE_CREATE_DEV failed: %s", strerror(saved));
+        lmm_progress("VDUSE_CREATE_DEV failed: %s", strerror(saved));
         close(st->ctl_fd);
         free(st);
         return -saved;
@@ -1078,14 +1088,14 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
     st->serving = true;
     if (pthread_create(&st->server, NULL, responder, st) == 0)
         st->server_up = true;
-    ok("created vduse device %s", st->name);
+    lmm_note("created vduse device %s", st->name);
 
     char command[160];
 
     snprintf(command, sizeof command,
              "vdpa dev add mgmtdev vduse name %s >/dev/null 2>&1", st->name);
     if (system(command) != 0) {
-        say("vdpa dev add failed (is the vdpa tool installed?)");
+        lmm_progress("vdpa dev add failed (is the vdpa tool installed?)");
         lmm_vduse_release();
         return -ENOENT;
     }
@@ -1123,11 +1133,11 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         }
     }
     if (st->domain_fd < 0) {
-        say("no domain descriptor (virtio driver did not bind?)");
+        lmm_progress("no domain descriptor (virtio driver did not bind?)");
         lmm_vduse_release();
         return -ENOENT;
     }
-    ok("obtained vduse domain descriptor at ioVA 0x%llx", (unsigned long long)st->domain_iova);
+    lmm_note("obtained vduse domain descriptor at ioVA 0x%llx", (unsigned long long)st->domain_iova);
 
     /* vhost_vdpa is what stores a userspace address in map->addr. */
     snprintf(command, sizeof command,
@@ -1177,7 +1187,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         closedir(directory);
     }
     if (minor < 0) {
-        say("no vhost-vdpa device for %s", st->name);
+        lmm_progress("no vhost-vdpa device for %s", st->name);
         lmm_vduse_release();
         return -ENOENT;
     }
@@ -1188,7 +1198,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
 
     st->vhost_fd = open(st->vdev_node, O_RDWR | O_CLOEXEC);
     if (st->vhost_fd < 0) {
-        say("could not open %s", st->vdev_node);
+        lmm_progress("could not open %s", st->vdev_node);
         lmm_vduse_release();
         return -errno;
     }
@@ -1213,7 +1223,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         } range = {0};
 
         if (ioctl(st->vhost_fd, VHOST_VDPA_GET_IOVA_RANGE, &range) == 0)
-            ok("device accepts ioVA 0x%llx..0x%llx",
+            lmm_note("device accepts ioVA 0x%llx..0x%llx",
                (unsigned long long)range.first,
                (unsigned long long)range.last);
         }
@@ -1263,17 +1273,17 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
         }
     }
     if (st->window_fd < 0) {
-        say("could not create the window file (%s)", strerror(errno));
+        lmm_progress("could not create the window file (%s)", strerror(errno));
     } else if (!window_ok) {
-        say("could not place the address window (%s)", strerror(errno));
+        lmm_progress("could not place the address window (%s)", strerror(errno));
     }
     if (!window_ok) {
         lmm_vduse_release();
         return -ENOMEM;
     }
-    ok("bound %s to vhost_vdpa", st->name);
+    lmm_note("bound %s to vhost_vdpa", st->name);
     st->window_va = (uint64_t)(uintptr_t)st->window;
-    ok("address window covers 0x%llx..0x%llx",
+    lmm_note("address window covers 0x%llx..0x%llx",
        (unsigned long long)st->window_va,
        (unsigned long long)(st->window_va + st->window_size));
     /* Prove the window is really resident where we think it is, because
@@ -1285,7 +1295,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
 
         *probe = 0x5a;
         value = *probe;
-        ok("window self-test %s", value == 0x5a ? "passed" : "FAILED");
+        lmm_note("window self-test %s", value == 0x5a ? "passed" : "FAILED");
         *probe = 0;
     }
 
@@ -1314,7 +1324,7 @@ int lmm_rw_open_vduse(struct lmm_rw *rw)
      * the value rather than on the sequence. */
 
     if (translate_boot(st) < 0) {
-        say("could not recover the kernel image mapping");
+        lmm_progress("could not recover the kernel image mapping");
         lmm_vduse_release();
         return -ENOENT;
     }

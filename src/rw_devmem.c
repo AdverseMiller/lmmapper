@@ -7,6 +7,7 @@
 
 #include "rw_devmem.h"
 #include "lmm_symbols.h"
+#include "lmm_log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -161,7 +162,11 @@ static int unlock_ram(struct lmm_rw *bootstrap, struct lmm_devmem *device) {
      * lockdown level is already lowered, and leaving it lowered while the
      * resources still refuse RAM would open /dev/mem and then refuse every
      * address in it. */
-    if (resource_layout_is_expected(bootstrap, root)) return -EINVAL;
+    if (resource_layout_is_expected(bootstrap, root)) {
+        lmm_progress("the struct resource layout is not the one assumed");
+        return -EINVAL;
+    }
+    lmm_progress("walking the resource tree from 0x%llx", (unsigned long long)root);
     /* Depth first: the sibling is set aside and the child taken next. A
      * sibling chain can loop back on its own head, so the work is bounded
      * rather than trusted to terminate. */
@@ -181,6 +186,8 @@ static int unlock_ram(struct lmm_rw *bootstrap, struct lmm_devmem *device) {
                 node + LMM_RESOURCE_FLAGS;
             device->resources[device->resource_count].flags = flags;
             device->resource_count++;
+            lmm_progress("cleared 0x%llx from the resource at 0x%llx",
+                         (unsigned long long)flags, (unsigned long long)node);
             if (write_word(bootstrap, node + LMM_RESOURCE_FLAGS,
                            (uint32_t)(flags & ~((uint64_t)IORESOURCE_UNBLOCK))))
                 return -EIO;
@@ -213,9 +220,11 @@ int lmm_devmem_unlock(struct lmm_rw *bootstrap, struct lmm_devmem **out) {
         int probe = unlock_lockdown(bootstrap, device);
 
         if (probe) {
+            lmm_progress("lowering the lockdown level failed: %s", strerror(-probe));
             free(device);
             return probe;
         }
+        lmm_note("lockdown level lowered");
     }
     {
         int probe = unlock_ram(bootstrap, device);
@@ -236,6 +245,9 @@ int lmm_devmem_unlock(struct lmm_rw *bootstrap, struct lmm_devmem **out) {
         return saved ? -saved : -EIO;
     }
     device->descriptor = descriptor;
+    lmm_note("/dev/mem opened for read and write (fd %d)", descriptor);
+    lmm_note("unlock complete: %zu resource%s had SYSTEM_RAM and BUSY cleared",
+             device->resource_count, device->resource_count == 1 ? "" : "s");
     *out = device;
     return 0;
 }
