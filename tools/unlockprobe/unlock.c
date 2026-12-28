@@ -27,6 +27,18 @@ static unsigned long locked_down_address;
 module_param(locked_down_address, ulong, 0);
 MODULE_PARM_DESC(locked_down_address, "address of the static kernel_locked_down");
 
+/* Which halves to perform, so the two gates can be told apart. A kernel whose
+ * /dev/mem is refused by the resource check alone would be satisfied by the
+ * resource writes only, and that decides what a bootstrap primitive has to be
+ * able to reach. */
+static int do_level = 1;
+module_param(do_level, int, 0444);
+MODULE_PARM_DESC(do_level, "lower the lockdown level as well (default 1)");
+
+static int do_resources = 1;
+module_param(do_resources, int, 0444);
+MODULE_PARM_DESC(do_resources, "clear the resource bits as well (default 1)");
+
 extern struct resource iomem_resource;
 
 static unsigned int read_level(void)
@@ -70,10 +82,12 @@ static int __init unlock_init(void)
 		pr_err("unlockprobe: pass locked_down_address=0x...\n");
 		return -EINVAL;
 	}
-	saved_level = read_level();
-	*(unsigned int *)locked_down_address = LOCKDOWN_NONE;
-
-	walk(root, root->child);
+	if (do_level) {
+		saved_level = read_level();
+		*(unsigned int *)locked_down_address = LOCKDOWN_NONE;
+	}
+	if (do_resources)
+		walk(root, root->child);
 
 	pr_info("unlockprobe: level %u -> %u, cleared %d resource(s)\n", saved_level,
 		read_level(), saved_count);
