@@ -965,14 +965,17 @@ void lmm_vduse_release(void)
     if (!st) return;
     g_vduse = NULL;
 
-    st->serving = false;
-    if (st->server_up) pthread_join(st->server, NULL);
-
+    /* Keep the responder alive across the closes: tearing the vhost device
+     * down makes the kernel ask the device questions, and a closed dev_fd
+     * leaves those questions unanswered. */
     if (st->window) munmap(st->window, st->window_size);
     if (st->window_fd >= 0) close(st->window_fd);
     if (st->vhost_fd >= 0) close(st->vhost_fd);
     if (st->domain_fd >= 0) close(st->domain_fd);
     if (st->dev_fd >= 0) close(st->dev_fd);
+
+    st->serving = false;
+    if (st->server_up) pthread_join(st->server, NULL);
 
     if (st->vdev_node_made) unlink(st->vdev_node);
 
