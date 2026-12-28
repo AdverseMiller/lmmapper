@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "lmm_live_command.h"
+#include <sys/utsname.h>
 #include "lmm_live.h"
 #include "lmm_symbols.h"
 
@@ -53,6 +54,16 @@ static int parse_argument(const char *text, uint64_t *value) {
     if (errno || *end) return -EINVAL;
     *value = parsed;
     return 0;
+}
+
+/* The running kernel's release, for error messages that have to say which
+ * kernel a module was expected to match. */
+static const char *kernel_release(void) {
+    static char release[64];
+    struct utsname system;
+
+    if (!release[0] && !uname(&system)) snprintf(release, sizeof release, "%s", system.release);
+    return release[0] ? release : "the running kernel";
 }
 
 int lmm_live_command(int argc, char **argv) {
@@ -133,7 +144,7 @@ int lmm_live_command(int argc, char **argv) {
         int loader_result = lmm_loader_load(module);
 
         if (loader_result) {
-            fprintf(stderr, "Loader insert failed: %s\n", strerror(-loader_result));
+            fprintf(stderr, "Error: kernel loader rejected %s: %s\n", module, strerror(-loader_result));
             return 1;
         }
         printf("Inserted %s through the kernel loader.\n", module);
@@ -145,15 +156,31 @@ int lmm_live_command(int argc, char **argv) {
     }
     result = lmm_elf_open(module, &image);
     if (result) {
-        fprintf(stderr, "ELF validation failed: %s\n", strerror(-result));
+        fprintf(stderr, "Error: %s: %s\n", module, strerror(-result));
         return 1;
+    }
+
+    /* Establish that the module belongs to this kernel before touching any
+     * kernel state. A module built against a different one names symbols this
+     * kernel does not have, and no amount of mapping will supply them; finding
+     * that out here costs a symbol lookup instead of a whole mapping. */
+    {
+        const char *missing = lmm_reloc_missing_symbol(&image, lmm_kallsyms_resolve, NULL);
+
+        if (missing) {
+            fprintf(stderr, "Error: %s requires %s, which %s does not provide.\n",
+                    module, missing, kernel_release());
+            fprintf(stderr, "Rebuild the module for the running kernel.\n");
+            lmm_elf_close(&image);
+            return 3;
+        }
     }
     result = lmm_live_open_options(&live, &backend, source, write_backend, object);
     if (result) {
-        fprintf(stderr, "Live backend unavailable: %s\n", strerror(-result));
+        fprintf(stderr, "Error: no read/write source available: %s\n", strerror(-result));
         if (result == -ENOENT)
-            fprintf(stderr, "No read/write source is available; check that the "
-                            "backend's prerequisites are loaded.\n");
+            fprintf(stderr, "Load the backend's prerequisites, or select another "
+                            "backend with --write=.\n");
         lmm_elf_close(&image);
         return 1;
     }
@@ -162,16 +189,14 @@ int lmm_live_command(int argc, char **argv) {
         /* Name the module: an exit function it does not have is a different
          * mistake from a bad entry point, and both surface as ENOENT. */
         if (result == -ENOENT)
-            fprintf(stderr, "Manual map failed: %s has no %s%s%s\n", module, entry,
+            fprintf(stderr, "Error: %s defines no %s%s%s\n", module, entry,
                     exit_entry && *exit_entry ? " or " : "",
                     exit_entry && *exit_entry ? exit_entry : "");
         else {
-            fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n",
-                    strerror(-result), report.applied, report.deferred, report.unsupported);
+            fprintf(stderr, "Error: mapping failed: %s (%zu of %zu relocations applied)\n",
+                    strerror(-result), report.applied, report.total);
             if (report.deferred_symbol)
-                fprintf(stderr, "The kernel has no %s. The module was built against a kernel that does, "
-                                "so it will not run here however the mapping is done.\n",
-                        report.deferred_symbol);
+                fprintf(stderr, "Unresolved symbol: %s.\n", report.deferred_symbol);
         }
     }
     if (address) {

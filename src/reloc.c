@@ -313,3 +313,58 @@ int lmm_stage_relocate(const struct lmm_elf *image,
     *report = local;
     return 0;
 }
+
+const char *lmm_reloc_missing_symbol(const struct lmm_elf *image,
+                                     lmm_symbol_resolver resolve,
+                                     void *resolver_context)
+{
+    const char *missing = NULL;
+
+    if (!image || !image->header) return NULL;
+
+    for (size_t i = 0; i < image->header->e_shnum; i++) {
+        const Elf64_Shdr *rsec = &image->sections[i];
+        const Elf64_Shdr *symtab;
+        const Elf64_Shdr *string_table;
+        const Elf64_Sym *symbols;
+        const Elf64_Rela *relocs;
+        size_t count, symbol_count;
+
+        if (rsec->sh_type != SHT_RELA) continue;
+        if (rsec->sh_info >= image->header->e_shnum) continue;
+        if (rsec->sh_link >= image->header->e_shnum) continue;
+
+        symtab = &image->sections[rsec->sh_link];
+        string_table = &image->sections[symtab->sh_link];
+        symbols = (const void *)(image->bytes + symtab->sh_offset);
+        symbol_count = (size_t)(symtab->sh_size / sizeof(*symbols));
+        relocs = (const void *)(image->bytes + rsec->sh_offset);
+        count = (size_t)(rsec->sh_size / sizeof(*relocs));
+
+        for (size_t j = 0; j < count; j++) {
+            uint32_t index = ELF64_R_SYM(relocs[j].r_info);
+            const char *name;
+
+            if (missing || index >= symbol_count) continue;
+            if (symbols[index].st_shndx != SHN_UNDEF) continue;
+            if (!symbols[index].st_name ||
+                symbols[index].st_name >= string_table->sh_size) continue;
+
+            name = (const char *)(image->bytes + string_table->sh_offset +
+                                  symbols[index].st_name);
+            if (!memchr(name, 0, (size_t)(string_table->sh_size - symbols[index].st_name)))
+                continue;
+            if (!resolve) {
+                missing = name;
+                continue;
+            }
+            {
+                uint64_t value = 0;
+
+                if (resolve(resolver_context, name, &value)) missing = name;
+            }
+        }
+        if (missing) break;
+    }
+    return missing;
+}

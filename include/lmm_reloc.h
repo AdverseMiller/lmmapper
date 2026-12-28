@@ -42,4 +42,18 @@ int lmm_stage_relocate(const struct lmm_elf *image,
                        void *resolver_context,
                        struct lmm_reloc_report *report);
 
+/*
+ * Names the first symbol a relocation of this image needs that the resolver
+ * cannot supply, or NULL when every one of them resolves. Only symbols
+ * actually referenced by a relocation are considered, so an undefined symbol
+ * the module never calls is not mistaken for a missing one.
+ *
+ * This exists to be asked before any kernel state is changed. A module built
+ * against a kernel that differs from the running one cannot be made to work
+ * here, and saying so costs a symbol lookup rather than a full mapping.
+ */
+const char *lmm_reloc_missing_symbol(const struct lmm_elf *image,
+                                     lmm_symbol_resolver resolve,
+                                     void *resolver_context);
+
 #endif
