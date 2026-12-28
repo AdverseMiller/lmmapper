@@ -81,6 +81,7 @@ int lmm_live_command(int argc, char **argv) {
     /* Options may appear in any position; the four positional arguments are
      * the module, the entry point to call in it, and its two arguments. */
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) return 2;
         if (!strncmp(argv[i], "--read=", 7)) {
             if (!strcmp(argv[i] + 7, "kcore")) source = LMM_READ_KCORE;
             else if (!strcmp(argv[i] + 7, "primitive")) source = LMM_READ_PRIMITIVE;
@@ -118,7 +119,15 @@ int lmm_live_command(int argc, char **argv) {
         }
         positional++;
     }
-    if (positional != 4) return 2;
+    if (positional < 1) return 2;
+
+    /* Only the module is really required. A module's entry point is its
+     * init function unless it says otherwise, and the two arguments most
+     * callers pass are zeroes, so naming all four is the exception rather
+     * than the rule. */
+    if (!entry) entry = "init_module";
+    if (!argument1) argument1 = "0";
+    if (!argument2) argument2 = "0";
 
     if (loader) {
         int loader_result = lmm_loader_load(module);

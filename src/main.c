@@ -12,7 +12,8 @@ int main(int argc, char **argv) {
 
     if (result == 2)
         fprintf(stderr,
-                "Usage: %s <module.ko> <entry> <arg1> <arg2> [options]\n"
+                "Usage: %s <module.ko> [entry] [arg1] [arg2] [options]\n"
+                "  entry defaults to init_module and both arguments to 0\n"
                 "  --read=kcore|primitive  where reads come from (default kcore)\n"
                 "  --write=vduse|vuln      vulnerable interface used for writes\n"
                 "  --object=PATH           object the vulnerable interface opens\n"
