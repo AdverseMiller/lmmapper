@@ -18,6 +18,13 @@ struct lmm_reloc_report {
     size_t deferred;     /* external symbols without a synthetic definition */
     size_t unsupported;  /* relocation types the offline builder cannot handle */
     size_t skipped;      /* NONE, or relocation sections for non-alloc sections */
+    /* Name of the first symbol that could not be resolved, or NULL. It points
+     * into the image's own string table, so it stays valid for as long as the
+     * image does. A count alone does not say what to go and fix: a module built
+     * against one kernel can name a symbol another variant does not have at
+     * all, and that is a different mistake from a relocation the builder cannot
+     * express. */
+    const char *deferred_symbol;
 };
 
 /*

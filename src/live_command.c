@@ -165,8 +165,14 @@ int lmm_live_command(int argc, char **argv) {
             fprintf(stderr, "Manual map failed: %s has no %s%s%s\n", module, entry,
                     exit_entry && *exit_entry ? " or " : "",
                     exit_entry && *exit_entry ? exit_entry : "");
-        else
-            fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n", strerror(-result), report.applied, report.deferred, report.unsupported);
+        else {
+            fprintf(stderr, "Manual map failed: %s (relocations: %zu applied, %zu deferred, %zu unsupported)\n",
+                    strerror(-result), report.applied, report.deferred, report.unsupported);
+            if (report.deferred_symbol)
+                fprintf(stderr, "The kernel has no %s. The module was built against a kernel that does, "
+                                "so it will not run here however the mapping is done.\n",
+                        report.deferred_symbol);
+        }
     }
     if (address) {
         printf("[+] mapped image at 0x%016" PRIx64 "\n", address);

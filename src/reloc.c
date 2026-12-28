@@ -202,6 +202,8 @@ int lmm_stage_relocate(const struct lmm_elf *image,
         const Elf64_Shdr *symtab;
         const Elf64_Sym *symbols;
         const Elf64_Rela *relocs;
+        const char *symbol_names;
+        size_t symbol_names_size;
         size_t count;
         size_t symbol_count;
 
@@ -235,6 +237,12 @@ int lmm_stage_relocate(const struct lmm_elf *image,
         symbols = (const void *)(image->bytes + symtab->sh_offset);
         symbol_count = (size_t)(symtab->sh_size / sizeof(*symbols));
         relocs = (const void *)(image->bytes + rsec->sh_offset);
+        /* Symbol names live in the string table the symbol table links to, not
+         * in the section-name table the image carries at the top level. */
+        symbol_names = symtab->sh_link < image->header->e_shnum ?
+            (const char *)(image->bytes + image->sections[symtab->sh_link].sh_offset) : NULL;
+        symbol_names_size = symtab->sh_link < image->header->e_shnum ?
+            image->sections[symtab->sh_link].sh_size : 0;
 
         for (size_t j = 0; j < count; j++) {
             unsigned type = ELF64_R_TYPE(relocs[j].r_info);
@@ -275,6 +283,9 @@ int lmm_stage_relocate(const struct lmm_elf *image,
                                &symbols[symbol_index], virtual_base,
                                resolve, resolver_context, &value);
             if (err == -ENOENT) {
+                if (!local.deferred_symbol && symbol_names &&
+                    symbols[symbol_index].st_name < symbol_names_size)
+                    local.deferred_symbol = symbol_names + symbols[symbol_index].st_name;
                 local.deferred++;
                 continue;
             }
